@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ForgeKernel hardware API 1.0",
+  "$ref": "#/$defs/HardwareDescriptor",
+  "$defs": {
+    "Name": {"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$"},
+    "Text": {"type":"string","minLength":1,"pattern":"\\S"},
+    "Names": {"type":"array","items":{"$ref":"#/$defs/Text"},"uniqueItems":true},
+    "Digest": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+    "HardwareTarget": {
+      "type":"object","required":["hardware","arch","language"],
+      "properties":{"hardware":{"$ref":"#/$defs/Name"},"arch":{"$ref":"#/$defs/Name"},"language":{"$ref":"#/$defs/Name"}}
+    },
+    "HardwareDescriptor": {
+      "type":"object","required":["name","release","api_major","api_minor","min_core_minor","targets"],
+      "properties":{
+        "name":{"$ref":"#/$defs/Name"},"release":{"$ref":"#/$defs/Text"},
+        "api_major":{"const":1},"api_minor":{"type":"integer","minimum":0},"min_core_minor":{"const":0},
+        "targets":{"type":"array","minItems":1,"items":{"$ref":"#/$defs/HardwareCapabilities"}}
+      }
+    },
+    "HardwareCapabilities":{
+      "type":"object",
+      "required":["arch","language","kernel_file","build","artifact_type","tensor_abi","timings","modes","delivery","profiles"],
+      "properties":{
+        "arch":{"$ref":"#/$defs/Name"},"language":{"$ref":"#/$defs/Name"},
+        "kernel_file":{"type":"string","pattern":"^kernel\\.[a-zA-Z0-9_]+$"},
+        "tensor_abi":{"const":"torch"},"modes":{"$ref":"#/$defs/Names"},"delivery":{"$ref":"#/$defs/Names"},
+        "profiles":{"$ref":"#/$defs/Names"},"timings":{"$ref":"#/$defs/Names"}
+      },
+      "oneOf":[
+        {"properties":{"build":{"const":"python"},"kernel_file":{"const":"kernel.py"},"artifact_type":{"const":"python_source"}}},
+        {"properties":{"build":{"const":"native"},"artifact_type":{"enum":["shared_library","device_binary"]}}}
+      ]
+    },
+    "WorkerInfo":{
+      "type":"object","required":["descriptor","dependencies"],
+      "properties":{"descriptor":{"$ref":"#/$defs/HardwareDescriptor"},
+        "dependencies":{"type":"array","items":{"type":"object","required":["name","status"],
+          "properties":{"name":{"$ref":"#/$defs/Text"},"status":{"enum":["ready","missing","deferred"]},"version":{"$ref":"#/$defs/Text"}}}}}
+    },
+    "DeviceInfo":{
+      "type":"object","required":["id","available","busy_pids"],
+      "properties":{"id":{"$ref":"#/$defs/Text"},"available":{"type":"boolean"},
+        "resource_id":{"$ref":"#/$defs/Text"},"arch":{"$ref":"#/$defs/Name"},
+        "busy_pids":{"type":"array","items":{"type":"integer","minimum":1}}},
+      "if":{"properties":{"available":{"const":true}}},"then":{"properties":{"busy_pids":{"maxItems":0}}}
+    },
+    "DeviceBinding":{
+      "type":"object","required":["target","physical_id","resource_id","job_dir","capabilities","protocol"],
+      "properties":{"target":{"$ref":"#/$defs/HardwareTarget"},"physical_id":{"$ref":"#/$defs/Text"},
+        "resource_id":{"$ref":"#/$defs/Text"},"job_dir":{"$ref":"#/$defs/Text"},
+        "capabilities":{"$ref":"#/$defs/HardwareCapabilities"},"protocol":{"const":{"major":1,"minor":0}}}
+    },
+    "RuntimeInfo":{
+      "type":"object","required":["physical_id","resource_id","logical_id","arch","model","driver","runtime","clock","visible_count"],
+      "properties":{"physical_id":{"$ref":"#/$defs/Text"},"resource_id":{"$ref":"#/$defs/Text"},
+        "logical_id":{"$ref":"#/$defs/Text"},"arch":{"$ref":"#/$defs/Name"},"model":{"$ref":"#/$defs/Text"},
+        "driver":{"$ref":"#/$defs/Text"},"runtime":{"$ref":"#/$defs/Text"},"clock":{"$ref":"#/$defs/Text"},"visible_count":{"const":1},
+        "simulated":{"type":"boolean"},"toolchain":{"$ref":"#/$defs/Text"},"toolchain_version":{"$ref":"#/$defs/Text"}}
+    },
+    "Tool":{
+      "type":"object","required":["name","version"],"properties":{"name":{"$ref":"#/$defs/Text"},"version":{"$ref":"#/$defs/Text"}}
+    },
+    "BuildRequest":{
+      "type":"object","required":["source","build_dir","entry","target","signature","shapes","timeout_s"],
+      "properties":{"target":{"$ref":"#/$defs/HardwareTarget"},"entry":{"const":"run"},"timeout_s":{"type":"integer","minimum":1},
+        "signature":{"type":"object","required":["inputs","outputs"]},"shapes":{"type":"array","minItems":1}}
+    },
+    "BuildArtifact":{
+      "type":"object","required":["path","entry","artifact_type","toolchain","diagnostics"],
+      "properties":{"path":{"$ref":"#/$defs/Text"},"entry":{"const":"run"},"artifact_type":{"enum":["shared_library","device_binary"]},
+        "toolchain":{"$ref":"#/$defs/Tool"},"diagnostics":{"type":"array","items":{"type":"string"}}}
+    },
+    "ProfileProbe":{
+      "type":"object","required":["status","capabilities","reason"],
+      "properties":{"status":{"enum":["ok","unavailable","failed"]},"capabilities":{"$ref":"#/$defs/Names"},"reason":{"type":["string","null"]}}
+    },
+    "Scope":{
+      "type":"object","required":["side","workload","calls"],
+      "properties":{"side":{"const":"candidate"},"workload":{"$ref":"#/$defs/Text"},"calls":{"type":"integer","minimum":1}}
+    },
+    "ProfileRequest":{
+      "$ref":"#/$defs/Scope","required":["capabilities","output_dir"],
+      "properties":{"capabilities":{"$ref":"#/$defs/Names"},"output_dir":{"$ref":"#/$defs/Text"}}
+    },
+    "ProfileResult":{
+      "type":"object","required":["schema_version","status","tool","scope","metrics","events","artifacts"],
+      "properties":{"schema_version":{"const":1},"status":{"enum":["ok","unavailable","failed"]},"tool":{"$ref":"#/$defs/Tool"},
+        "scope":{"$ref":"#/$defs/Scope"},"metrics":{"type":"array","items":{"type":"object","required":["name","value","unit","aggregation"],"properties":{"value":{"type":"number"}}}},
+        "events":{"type":"array","items":{"type":"object","required":["name","start_ns","duration_ns","queue"]}},"artifacts":{"$ref":"#/$defs/Names"}}
+    },
+    "HardwareDiagnostic":{
+      "type":"object","required":["stage","code","message","retryable"],
+      "properties":{"stage":{"$ref":"#/$defs/Text"},"code":{"enum":["CONFIG","PLUGIN","RESOURCE","ENVIRONMENT","BUILD","CANDIDATE","MEASUREMENT","PROFILE","TRANSPORT"]},
+        "message":{"type":"string"},"retryable":{"type":"boolean"}}
+    }
+  }
+}

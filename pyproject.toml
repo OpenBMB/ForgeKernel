@@ -22,3 +22,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+"forgekernel.hardware" = ["schemas/v1/*.json"]
+"forgekernel" = ["card_template/*.toml", "card_template/*.sh", "card_template/eval/*.py"]
