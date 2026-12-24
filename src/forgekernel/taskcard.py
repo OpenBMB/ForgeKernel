@@ -46,6 +46,8 @@ def ref_tree(op: str) -> str:
 
 
 def kernel_file(task) -> str:
+    if task.hardware_plan:
+        return task.hardware_plan["capabilities"]["kernel_file"]
     return KERNEL_FILE[task.language]
 
 
@@ -88,6 +90,8 @@ def card_problem(task, check, *, reference_impl: dict | None = None,
         "source": {"task": task.name, "upstream": "forgekernel task",
                    "dataset": "the task's own shapes and input groups"},
     }
+    if task.hardware != "nvidia":
+        out.update(hardware=task.hardware, build=task.hardware_plan["capabilities"]["build"])
     if len(workloads) > 1:
         out["group"] = [{"index": i, "name": w["uuid"], "workload": w}
                         for i, w in enumerate(workloads)]
@@ -132,6 +136,8 @@ def write_card(run, task, check, machine) -> Path:
     lb_dir = op_dir / LB_DIR
     lb_dir.mkdir(parents=True, exist_ok=True)
     for name in EVAL_FILES:
+        if name == "ncu_probe.py" and task.hardware != "nvidia":
+            continue
         shutil.copy2(template_dir() / "eval" / name, op_dir / "eval" / name)
     for s in task.shapes:
         for g in s.inputs:
@@ -145,16 +151,20 @@ def write_card(run, task, check, machine) -> Path:
            "group_note": "Every input group of every shape is judged and timed; the gate is "
                          "the geomean over the groups, then over the shapes.\n"}
     (op_dir / "eval" / "bench.py").write_text(lbmod.BENCH_TEMPLATE.format(**fmt), encoding="utf-8")
-    (op_dir / "eval" / "ncu_run.py").write_text(lbmod.NCU_TEMPLATE.format(**fmt), encoding="utf-8")
+
     entry = op_dir / "gpu_entry.sh"
-    text = lbmod.GPU_ENTRY_TEMPLATE.format(
-        name=task.name, suite=SUITE, arch=CUTE_ARCH.get(task.arch, task.arch + "a"),
-        clock="", mem_clock="", require_lock="0",
-        clock_note="A task runs at the GPU's own clocks unless LB_SM_CLOCK_MHZ / "
-                   "LB_MEM_CLOCK_MHZ pin one (that needs permission to lock); the eval JSON "
-                   "records which (leaderboard.clock).")
-    entry.write_text(text.replace("--launch-count 24", f"--launch-count {ncu_launch_count(problem)}"),
-                     encoding="utf-8")
+    if task.hardware == "nvidia":
+        (op_dir / "eval" / "ncu_run.py").write_text(lbmod.NCU_TEMPLATE.format(**fmt), encoding="utf-8")
+        text = lbmod.GPU_ENTRY_TEMPLATE.format(
+            name=task.name, suite=SUITE, arch=CUTE_ARCH.get(task.arch, task.arch + "a"),
+            clock="", mem_clock="", require_lock="0",
+            clock_note="A task runs at the GPU's own clocks unless LB_SM_CLOCK_MHZ / "
+                       "LB_MEM_CLOCK_MHZ pin one (that needs permission to lock); the eval JSON "
+                       "records which (leaderboard.clock).")
+        text = text.replace("--launch-count 24", f"--launch-count {ncu_launch_count(problem)}")
+    else:
+        text = (template_dir() / "torch_entry.sh").read_text(encoding="utf-8")
+    entry.write_text(text, encoding="utf-8")
     entry.chmod(0o755)
     (op_dir / kf).write_text(render_kernel_stub(task, check), encoding="utf-8")
     (op_dir / "window.toml").write_text(render_window_toml(task, check), encoding="utf-8")
@@ -190,13 +200,24 @@ def seal_reference(run, task, op_dir: Path) -> dict:
     update_problem(op_dir, reference_impl=impl, time_reference=True)
     sealref.write_trees(op_dir, run.operators_dir / ref_tree(task.name), sol, module,
                         template_dir() / "eval", kernel_file=kernel_file(task),
-                        deny_modules=ref.deny_modules)
+                        deny_modules=ref.deny_modules, ncu=task.hardware == "nvidia")
     for tree in (op_dir, run.operators_dir / ref_tree(task.name)):
         if (tree / ".git").exists():
             _commit(tree, f"Chore: seal the {task.name} reference")
         else:
             _git_init(tree, f"Chore: seal the {task.name} reference")
     return impl
+
+
+def sealed_tree_ready(tree: Path) -> bool:
+    """The runner extracts HEAD, so a payload in the working tree alone is insufficient."""
+    if not all((tree / path).is_file() for path in
+               (PROBLEM, sealref.PAYLOAD, "submit.local.toml", ".git/HEAD")):
+        return False
+    return subprocess.run(
+        ["git", "-C", str(tree), "cat-file", "-e", f"HEAD:{sealref.PAYLOAD}"],
+        capture_output=True, env=_git_env(),
+    ).returncode == 0
 
 
 def set_tolerance(op_dir: Path, tolerance: dict, how: str) -> None:
@@ -210,6 +231,10 @@ def set_tolerance(op_dir: Path, tolerance: dict, how: str) -> None:
     if (ref / PROBLEM).exists():
         shutil.copy2(Path(op_dir) / PROBLEM, ref / PROBLEM)
         _commit(ref, "Chore: freeze the judge's tolerance")
+    if problem.get("hardware"):
+        from forgekernel.hardware.receipts import freeze_contract
+        from forgekernel.runs import open_run
+        freeze_contract(open_run(op_dir.parents[1]), op_dir, ref)
 
 
 BOARD_DIR = "leaderboard"           # tasks/<op>/leaderboard/{card,ref}
@@ -279,9 +304,14 @@ def write_submit(tree: Path, task, machine, timeout: int = JOB_TIMEOUT_S) -> Pat
         "[exec]", f'host = {json.dumps(machine.remote_host)}',
         f'workdir = {json.dumps(machine.remote_workdir)}',
         f'env_file = {json.dumps(machine.remote_env_file)}', f'gpu = "{machine.gpu}"',
-        "[env]", 'PYTHONUNBUFFERED = "1"',
-        f'CUTE_DSL_ARCH = "{CUTE_ARCH.get(task.arch, task.arch + "a")}"',
     ]
+    if task.hardware != "nvidia":
+        from forgekernel.hardware.manager import select_device
+        lines[-1] = "gpu = " + json.dumps(select_device(task.hardware, machine))
+        lines.append(f'hardware = "{task.hardware}"')
+    lines.extend(["[env]", 'PYTHONUNBUFFERED = "1"'])
+    if task.hardware == "nvidia":
+        lines.append(f'CUTE_DSL_ARCH = "{CUTE_ARCH.get(task.arch, task.arch + "a")}"')
     p = Path(tree) / "submit.toml"
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return p
@@ -318,6 +348,7 @@ def write_loop_toml(run, task, op_dir: Path, *, deny: list[str], ncu: bool = Tru
         ]
     else:
         rt = ref_tree(task.name)
+        recon = rt if task.hardware == "nvidia" or task.mode == MODE_BLACKBOX else ""
         name = f"the task's reference ({task.reference.run_file.name}:{task.reference.run_fn})"
         lines += [
             f'oracle_mode = "{"blackbox" if task.mode == MODE_BLACKBOX else "source"}"',
@@ -325,7 +356,7 @@ def write_loop_toml(run, task, op_dir: Path, *, deny: list[str], ncu: bool = Tru
         if task.mode != MODE_BLACKBOX:
             lines.append(f"oracle      = {json.dumps(str(_snapshot_path(run, task, task.reference.source)))}")
         lines += [
-            f'recon_op           = "{rt}"',
+            f'recon_op           = "{recon}"',
             'ref_mode           = "sealref"',
             f'ref_submit_op      = "{rt}"',
             "ref_in_job         = true",
@@ -335,15 +366,22 @@ def write_loop_toml(run, task, op_dir: Path, *, deny: list[str], ncu: bool = Tru
             'arch_ref_mode      = "sealref"',
             f'arch_ref_submit_op = "{rt}"',
             f"arch_ref_name      = {json.dumps(name)}",
-            f'ref_price_op       = "{rt}"',
-            'ref_price_app      = ["python3", "sealref.py", "ncu"]',
             'ref_from_goal      = "off"',
         ]
+        if task.hardware == "nvidia":
+            lines += [f'ref_price_op       = "{rt}"',
+                      'ref_price_app      = ["python3", "sealref.py", "ncu"]']
+    if task.hardware != "nvidia":
+        ncu = False
+        lines += [f'hardware = "{task.hardware}"',
+                  f'hardware_instructions = {json.dumps(task.hardware_instructions)}',
+                  'ref_price_op = ""']
     if not ncu:
+        preflight = "warn" if task.hardware == "nvidia" else "off"
         lines += [
             "# NCU cannot profile on this machine: timing only",
             "ncu_available     = false",
-            'job_env_preflight = "warn"',
+            f'job_env_preflight = "{preflight}"',
             'timeline_probe    = "off"',
             "stall_pricing     = false",
             "orch_census       = false",
@@ -371,7 +409,12 @@ def render_kernel_stub(task, check) -> str:
     shapes = "\n".join(f"    {s.name}: {json.dumps(s.axes)}" for s in task.shapes)
     ins = "\n".join(_spec(n, s) for n, s in check.definition["inputs"].items())
     outs = "\n".join(_spec(n, s) for n, s in check.definition["outputs"].items())
-    if task.language == "cuda":
+    if task.hardware_plan and (stub := task.hardware_resources.get("stub.txt")):
+        values = {"TASK_NAME": task.name, "INPUT_NAMES": ", ".join(check.inputs),
+                  "SIGNATURE_JSON": json.dumps(check.definition)}
+        import re
+        return re.sub(r"\{\{(\w+)\}\}", lambda match: values[match[1]], stub)
+    if task.language == "cuda" and not task.hardware_plan:
         params = ", ".join(lbmod._cpp_param(n, s) for n, s in check.definition["inputs"].items())
         comment = "\n".join("// " + line for line in (
             f"{task.name} -- the student's kernel, CUDA C++ (one file, its own torch binding).",

@@ -274,6 +274,8 @@ def parse_eval(text: str) -> EvalResult:
                                     f"{why[:300]}")
         return EvalResult(correctness=False,
                           error="no eval JSON block in the job log (job died before the verdict?)")
+    if obj.get("simulated"):
+        return EvalResult(correctness=False, error="simulation cannot be scored")
     if scope := obj.get("workload_scope"):
         # a group card timed on part of its group (FK_LB_WORKLOAD_SCOPE, the seeded
         # meta tools' setting) — a pricing reading, never a gate: the gate is the

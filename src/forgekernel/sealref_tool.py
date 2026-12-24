@@ -44,8 +44,9 @@ def check() -> int:
     lb = _lb()
     problem = lb.load_problem()
     fn, dps = lb._impl(problem, "ref")
-    inp = lb.first_inputs(problem, "cuda")
-    outs = lb.call_impl(problem, fn, inp, dps, "cuda", no_grad=True)
+    device = problem.get("device", "cuda")
+    inp = lb.first_inputs(problem, device)
+    outs = lb.call_impl(problem, fn, inp, dps, device, no_grad=True)
     print("[sealref] check ok:", [tuple(o.shape) for o in outs])
     return 0
 
@@ -55,7 +56,7 @@ def crosscheck() -> int:
     lb = _lb()
     problem = lb.load_problem()
     fn, dps = lb._impl(problem, "ref")
-    verdict, _ = lb.judge_workloads(problem, fn, dps, "cuda")  # every workload of a group card
+    verdict, _ = lb.judge_workloads(problem, fn, dps, problem.get("device", "cuda"))  # every workload of a group card
     print(f"[sealref] crosscheck {'PASS' if verdict['pass'] else 'FAIL'}: {verdict['status']}"
           + (f" — {verdict.get('error')}" if not verdict["pass"] else ""))
     return 0 if verdict["pass"] else 1

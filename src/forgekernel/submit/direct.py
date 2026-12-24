@@ -9,7 +9,7 @@ One run:
    under ``<op>/.exec/tree``, or on the host
    under ``<workdir>/<run>/<op>`` -- so a run never inherits the last run's build products.
 2. Take the GPU lock, then ``bash gpu_entry.sh <mode>`` with the tree's ``[env]``,
-   ``CUDA_VISIBLE_DEVICES`` and ``TASK_TIMEOUT``. The lock is per GPU and per machine
+   the adapter device environment and ``TASK_TIMEOUT``. The lock is per GPU and per machine
    (two runs on one GPU would time each other), shared by every op and every run.
 3. Map the exit: rc 0 -> Succeeded; the task ran and failed -> Failed; ssh could not
    deliver it (no begin marker) -> retried, then Failed with TRANSPORT_ERROR_MARKER, which
@@ -62,7 +62,7 @@ def lock_dir() -> Path:
 
 
 @contextmanager
-def gpu_lock(gpu: str, log_file=None, poll_s: float = 30.0):
+def gpu_lock(gpu: str, log_file=None, poll_s: float = 30.0, *, deadline=None):
     """Hold this machine's lock on GPU ``gpu`` for the duration; say so while waiting."""
     d = lock_dir()
     d.mkdir(parents=True, exist_ok=True)
@@ -77,6 +77,9 @@ def gpu_lock(gpu: str, log_file=None, poll_s: float = 30.0):
                     log_file.write(f"[direct] GPU {gpu} is in use by another forgekernel run "
                                    f"-- waiting\n")
                     log_file.flush()
+                if deadline is not None and time.monotonic() >= deadline:
+                    from forgekernel.hardware.api import DeviceUnavailableError
+                    raise DeviceUnavailableError("device lock timeout", retryable=True)
                 time.sleep(poll_s)
                 waited += poll_s
         try:
@@ -110,8 +113,13 @@ def _entry_argv(cfg: SubmitConfig, mode: str) -> list[str]:
     return ["bash", cfg.entry_script, mode]
 
 
+# The four bridge variables belong exclusively to a worker subprocess.
+_WORKER_ENV = ("FK_HW_REQUEST", "FK_HW_OUTPUT", "FK_HW_BRIDGE", "FK_HW_PYTHON")
+
+
 def _job_env(cfg: SubmitConfig) -> dict:
-    return {**cfg.env, "TASK_TIMEOUT": str(cfg.timeout), "CUDA_VISIBLE_DEVICES": cfg.exec_gpu}
+    env = {k: v for k, v in cfg.env.items() if k not in _WORKER_ENV}
+    return {**env, "TASK_TIMEOUT": str(cfg.timeout), "CUDA_VISIBLE_DEVICES": cfg.exec_gpu}
 
 
 class DirectRunner:
@@ -120,6 +128,7 @@ class DirectRunner:
     def __init__(self, cfg: SubmitConfig, run=subprocess.run, popen=subprocess.Popen,
                  sleep=time.sleep):
         self.cfg = cfg
+        self.job_id = self.receipt = None
         self._run = run
         self._popen = popen
         self._sleep = sleep
@@ -130,6 +139,10 @@ class DirectRunner:
 
     def run_mode(self, branch: str, mode: str, log_file) -> str:
         with locked(Path(self.cfg.op_dir)):
+            if self.cfg.hardware != "nvidia":
+                branch = subprocess.check_output(
+                    ["git", "-C", self.cfg.op_dir, "rev-parse", "--verify", "--end-of-options",
+                     branch + "^{commit}"], text=True).strip()
             payload = _payload(self.cfg, branch)
             if self.cfg.delivery == "local":
                 return self._run_local(payload, branch, mode, log_file)
@@ -142,10 +155,15 @@ class DirectRunner:
         shutil.rmtree(tree, ignore_errors=True)
         tree.mkdir(parents=True)
         _extract(payload, tree)
-        env = {**os.environ, **_job_env(self.cfg)}
+        if self.cfg.hardware != "nvidia":
+            from forgekernel.hardware.runner import run
+            return run(self, tree, branch, mode, log_file)
         log_file.write(f"[direct] local GPU {self.cfg.exec_gpu} branch={branch} mode={mode}\n")
         log_file.flush()
         with gpu_lock(self.cfg.exec_gpu, log_file):
+            env = {**os.environ, **_job_env(self.cfg)}
+            for key in _WORKER_ENV:
+                env.pop(key, None)
             log_file.write(f"{BEGIN_MARKER}\n")
             log_file.flush()
             proc = self._popen(_entry_argv(self.cfg, mode), cwd=tree, env=env,
@@ -183,6 +201,7 @@ class DirectRunner:
         parts = [f"cd {shlex.quote(remote_tree(self.cfg))}"]
         if self.cfg.exec_env_file:
             parts.append(f". {shlex.quote(self.cfg.exec_env_file)}")
+        parts.append("unset " + " ".join(_WORKER_ENV))
         parts += [f"export {k}={shlex.quote(str(v))}" for k, v in sorted(env.items())
                   if k not in secrets]
         # a secret is read off stdin, never spelled on a command line `ps` shows

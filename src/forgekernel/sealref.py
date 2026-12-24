@@ -200,7 +200,7 @@ def guard_card_gpu_entry(text: str, module: str, key_env: str = KEY_ENV,
 
 
 def ref_tree_gpu_entry(card_text: str, module: str, key_env: str = KEY_ENV,
-                      deny_modules=()) -> str:
+                      deny_modules=(), *, ncu_enabled=True) -> str:
     """The recon tree's gpu_entry.sh: the card's environment and clock lock, the sealref
     tasks, and a guarded `cmd`."""
     card_text = re.sub(r"\n# Blackbox guard \(.*?\n}\n", "\n", card_text, flags=re.S)  # the card's own
@@ -211,6 +211,8 @@ def ref_tree_gpu_entry(card_text: str, module: str, key_env: str = KEY_ENV,
     before = _with_key_preamble(head + before.split("\n", 1)[1], key_env)
     ncu = ('ncu_bounded ncu --csv --target-processes all --profile-from-start off \\\n'
            '            --launch-count 24 --kill yes --metrics "$NCU_METRICS" python3 eval/ncu_run.py')
+    if not ncu_enabled:
+        ncu = 'echo "Profiling disabled"'
     tasks = f'''case "$TASK" in
     check)       run_with_timeout python3 sealref.py check ;;
     crosscheck)  run_with_timeout python3 sealref.py crosscheck ;;
@@ -243,7 +245,7 @@ REF_GITIGNORE = f"*.local.toml\n{KEY_FILE}\n__pycache__/\n*.pyc\nnotes/*.log\n.j
 
 def write_trees(card_dir: Path, ref_dir: Path, sol: dict, module: str, template_eval: Path,
                 key: str | None = None, kernel_file: str = "kernel.py",
-                deny_modules=()) -> tuple[list[Path], str]:
+                deny_modules=(), ncu=True) -> tuple[list[Path], str]:
     """Seal the solution into the card (payload, loader, key) and write the recon tree next
     to it. Returns (created paths, the key). ``deny_modules``: the reference's package as
     installed on the GPU machine, refused to both trees' `cmd` like the payload is."""
@@ -296,9 +298,10 @@ def write_trees(card_dir: Path, ref_dir: Path, sol: dict, module: str, template_
     shutil.copytree(card_dir / "eval", ref_dir / "eval",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "ncu_run.py"))
     created.append(ref_dir / "eval")
-    put(ref_dir, "eval/ncu_run.py", REF_NCU_RUN)
+    if ncu:
+        put(ref_dir, "eval/ncu_run.py", REF_NCU_RUN)
     put(ref_dir, "gpu_entry.sh", ref_tree_gpu_entry(entry.read_text(), module,
-                                                    deny_modules=deny_modules), 0o755)
+                                                    deny_modules=deny_modules, ncu_enabled=ncu), 0o755)
     if (card_dir / "submit.toml").exists():
         text = (card_dir / "submit.toml").read_text()
         put(ref_dir, "submit.toml", re.sub(r"(?m)^timeout\s*=\s*\d+", "timeout = 2700", text))

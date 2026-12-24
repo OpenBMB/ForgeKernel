@@ -1,4 +1,4 @@
-"""Language modes: the CuTe DSL mode and the CUDA mode, kept apart.
+"""Language modes for CuTe DSL, CUDA and registered PyTorch accelerators.
 
 A loop ``language`` (loop.toml ``[loop].language`` / ``forge loop --language``)
 used to steer one thing only -- the ``{LANGUAGE}`` token in the student and
@@ -10,9 +10,10 @@ language ``cuda-sol``) then read DSL recipes, was told to keep a Python
 outran its kernel.
 
 This module is the one place that says which MODE a language belongs to and
-what each mode reads, so the two modes stay independent:
+what each mode reads:
 
-- the **cutedsl mode** (every language that is not a CUDA mode language) reads
+- **external targets** use only the frozen resources and run-local knowledge base.
+- the **cutedsl mode** (default) reads
   ``meta/<prompt>``, ``hw_kb/cutedsl/<arch>/``,
   ``docs/kb-provenance/``. Nothing here changes a byte of its path.
 - the **cuda mode** (``CUDA_LANGUAGES``) reads its own prompt set
@@ -24,6 +25,7 @@ what each mode reads, so the two modes stay independent:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 MODE_CUTEDSL = "cutedsl"
@@ -46,12 +48,40 @@ PROMPT_OVERLAY_DIR = {MODE_CUTEDSL: None, MODE_CUDA: "cuda"}
 DEFAULT_CUDA_LANGUAGE = "cuda-sol"
 
 
-def mode_of(language: str | None) -> str:
-    """The mode a loop language belongs to (anything not CUDA is the DSL mode)."""
+@dataclass(frozen=True)
+class ExecutionTarget:
+    """A resolved external target. Convert to text only at the prompt boundary."""
+    hardware: str
+    language: str
+    arch: str
+    kernel_file: str
+    build: str
+    root: Path
+
+    @classmethod
+    def from_plan(cls, plan: dict, folder: Path):
+        cap = plan["capabilities"]
+        return cls(**plan["target"], kernel_file=cap["kernel_file"], build=cap["build"],
+                   root=folder / "hardware")
+
+    def __str__(self):
+        return self.language
+
+
+Language = str | ExecutionTarget
+
+
+def platform_of(language: Language | None) -> str | None:
+    return language.hardware if isinstance(language, ExecutionTarget) else None
+
+
+def mode_of(language: Language | None) -> str:
+    if platform_of(language):
+        return "plugin"
     return MODE_CUDA if language in CUDA_LANGUAGES else MODE_CUTEDSL
 
 
-def is_cuda(language: str | None) -> bool:
+def is_cuda(language: Language | None) -> bool:
     return mode_of(language) == MODE_CUDA
 
 
@@ -59,34 +89,43 @@ def is_cuda_kernel_file(kernel_file: str | Path | None) -> bool:
     return str(kernel_file or "").endswith(CUDA_KERNEL_SUFFIXES)
 
 
-def kb_root_name(language: str | None) -> str:
+def kb_root_name(language: Language | None) -> str:
     """The KB root directory (under the repo) the language's mode reads."""
+    if platform_of(language):
+        return str(language.root / "knowledge/hw_kb")
     return KB_ROOT[mode_of(language)]
 
 
 def kb_repo_root(kb_dir: Path) -> Path:
     """The repository a mode's KB root (``hw_kb/<mode>``) sits in."""
+    if Path(kb_dir).name == "hw_kb":
+        return Path(kb_dir).parent
     return Path(kb_dir).parents[1]
 
 
-def provenance_dir(repo_root: Path, language: str | None) -> Path:
+def provenance_dir(repo_root: Path, language: Language | None) -> Path:
     """Where the mode's KB provenance lives (human review only, no agent read set)."""
     base = Path(repo_root) / "docs" / "kb-provenance"
+    if platform_of(language):
+        return language.root / "knowledge/docs/kb-provenance"
     sub = PROVENANCE_SUBDIR[mode_of(language)]
     return base / sub if sub else base
 
 
-def owns_provenance(rel_path: str, language: str | None) -> bool:
+def owns_provenance(rel_path: str, language: Language | None) -> bool:
     """Whether a repo-relative ``docs/kb-provenance/...`` path belongs to the
     language's mode: the CUDA mode owns ``docs/kb-provenance/cuda/``, the DSL mode
     everything else under the root (the shared per-op ``gaps/`` archive included)."""
+    if platform_of(language):
+        return str(rel_path).startswith("docs/kb-provenance/")
     in_cuda = str(rel_path).startswith(f"docs/kb-provenance/{PROVENANCE_SUBDIR[MODE_CUDA]}/")
     return in_cuda if is_cuda(language) else not in_cuda
 
 
-def prompt_path(meta_dir: Path, name: str, language: str | None) -> Path:
-    """``meta/cuda/<name>`` for the CUDA mode when that overlay exists, else
-    ``meta/<name>``. A prompt with no overlay is language-neutral and shared."""
+def prompt_path(meta_dir: Path, name: str, language: Language | None) -> Path:
+    """External tasks use their provider snapshot. CUDA overlays the built-in prompts."""
+    if platform_of(language):
+        return language.root / "resources/prompts" / name
     overlay = PROMPT_OVERLAY_DIR[mode_of(language)]
     if overlay:
         p = Path(meta_dir) / overlay / name
@@ -101,12 +140,15 @@ def language_for_kernel_file(kernel_file: str | Path | None) -> str | None:
     return DEFAULT_CUDA_LANGUAGE if is_cuda_kernel_file(kernel_file) else None
 
 
-def language_problem(language: str, kernel_file: str | Path) -> str | None:
+def language_problem(language: Language, kernel_file: str | Path) -> str | None:
     """Why ``language`` cannot drive a student that edits ``kernel_file``, or None.
 
     The language picks the prompts and the KB, the file picks what the card
     builds; out of step, the student is told to write CuTe DSL into a ``.cu`` (or
     C++ into a ``.py``) and every tool reads the wrong thing."""
+    if platform_of(language):
+        return None if str(kernel_file) == language.kernel_file else (
+            f"{language.hardware}/{language} requires {language.kernel_file}")
     cu = is_cuda_kernel_file(kernel_file)
     if is_cuda(language) and not cu:
         return (f"language {language!r} is the CUDA mode but the kernel file is "

@@ -323,7 +323,8 @@ def describe(verdict: dict) -> list[str]:
 # --- running it ------------------------------------------------------------------
 def run(backend, sha: str, *, branch: str, op_dir: Path, profiles=DEFAULT_PROFILES,
         kernel_file: str = "kernel.py", budget_s: float | None = None,
-        trigger: str = "manual", log: Callable[[str], None] = print) -> dict:
+        trigger: str = "manual", log: Callable[[str], None] = print,
+        on_alarm: Callable[[str], None] | None = None) -> dict:
     """Submit one monitor job for ``sha`` through ``backend`` (RealBackend-shaped:
     with_file / push_ref / submit_gpu / last_job_id), classify it, append the record
     to ``op_dir/correctness_monitor.jsonl`` and return it. Raises what the backend
@@ -335,6 +336,8 @@ def run(backend, sha: str, *, branch: str, op_dir: Path, profiles=DEFAULT_PROFIL
     text = backend.submit_gpu(branch, mode)
     result = parse_log(text)
     verdict = classify(result)
+    if verdict["status"] == "alarm" and on_alarm is not None:
+        on_alarm(sha)
     rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "sha": sha, "tree": tree,
            "job": getattr(backend, "last_job_id", "") or None, "trigger": trigger,
            "profiles": list(profiles), **verdict, "result": result}
@@ -342,6 +345,7 @@ def run(backend, sha: str, *, branch: str, op_dir: Path, profiles=DEFAULT_PROFIL
         with open(Path(op_dir) / LEDGER, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except OSError as e:
+        rec["ledger_error"] = str(e)
         log(f"correctness monitor: could not append to {LEDGER} ({e})")
     for line in describe(verdict):
         log(line)

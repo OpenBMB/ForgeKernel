@@ -75,6 +75,8 @@ ForgeKernel 属于 **Forge 家族**，同一家族的项目还有
 
 ## 快速开始
 
+本地 PyTorch 加速设备可通过[外部硬件插件](docs/hardware-plugins.md)接入。运行 `forge --list-hardware` 查看已注册的插件，在 `task.toml` 的 `[task]` 中用 `hardware` 指定插件名。省略该字段时，默认使用下文的 NVIDIA 流程。
+
 **环境要求。** 运行 `forge` 的机器：Linux 或 macOS、Python ≥ 3.11、git，以及
 [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) CLI（已登录，或设置
 `ANTHROPIC_API_KEY`）；任务没有参照时还需要 tmux。GPU 机器（同一台或一台 ssh 主机）：NVIDIA

@@ -203,6 +203,9 @@ PROBLEM_FILE = Path(__file__).resolve().parent / "leaderboard" / "problem.json"
 
 # --- problem / definition ------------------------------------------------------
 
+HARDWARE = None  # installed only by the isolated v1 hardware worker
+
+
 def load_problem(path=None) -> dict:
     """The card's frozen problem (``eval/leaderboard/problem.json``)."""
     p = Path(path) if path else PROBLEM_FILE
@@ -210,6 +213,10 @@ def load_problem(path=None) -> dict:
     if problem.get("suite") not in SUITES:
         raise ValueError(f"{p}: suite must be one of {SUITES}, got {problem.get('suite')!r}")
     problem["_dir"] = str(p.parent)
+    if problem.get("suite") == SUITE_TASK and problem.get("hardware"):
+        if HARDWARE is None:
+            raise RuntimeError("external tasks require the hardware worker")
+        problem["device"] = HARDWARE.device
     return problem
 
 
@@ -567,9 +574,11 @@ def kernel_fence(problem: dict) -> str | None:
         return None
     card = Path(problem["_dir"]).parent.parent
     kfile = problem.get("kernel_file", "kernel.py")
-    src = (card / kfile).read_text()
-    cuda = Path(kfile).suffix in CUDA_KERNEL_SUFFIXES
-    if cuda:
+    src = (HARDWARE.candidate_source(card / kfile) if problem.get("hardware")
+           else (card / kfile).read_text())
+    native = problem.get("build") == "native"
+    cuda = native or (not problem.get("hardware") and Path(kfile).suffix in CUDA_KERNEL_SUFFIXES)
+    if cuda and not native:
         try:
             cuda_kernel_flags(src)
         except ValueError as e:
@@ -853,6 +862,10 @@ def normalize_outputs(problem: dict, result, device) -> list:
 
     def as_tensor(name, v):
         if isinstance(v, torch.Tensor):
+            if problem.get("hardware"):
+                if v.device.type != dev.type or (dev.index is not None and v.device.index != dev.index):
+                    raise ValueError(f"{name} returned on {v.device}, expected {dev}")
+                return v
             return v.to(dev) if v.device != dev else v
         return torch.tensor(v, dtype=dtypes[name], device=dev)
 
@@ -879,7 +892,9 @@ def call_impl(problem: dict, fn, inputs: list, dps: bool, device, *, no_grad: bo
             fn(*inputs, *outs)
         else:
             outs = normalize_outputs(problem, fn(*inputs), device)
-    if torch.cuda.is_available() and torch.device(device).type == "cuda":
+    if problem.get("hardware"):
+        HARDWARE.synchronize()
+    elif torch.cuda.is_available() and torch.device(device).type == "cuda":
         torch.cuda.synchronize(device)
     return outs
 
@@ -1019,6 +1034,8 @@ def _impl(problem: dict, which: str):
     card = Path(problem["_dir"]).parent.parent
     if which == "kernel":
         kpath = card / problem.get("kernel_file", "kernel.py")
+        if problem.get("hardware"):
+            return HARDWARE.candidate(problem, kpath, load_entry), False
         load = load_cuda_entry if kpath.suffix in CUDA_KERNEL_SUFFIXES else load_entry
         return load(kpath, problem.get("entry", "run")), bool(problem.get("dps", True))
     ref = problem.get("reference_impl") or {"kind": "definition"}
@@ -1043,7 +1060,7 @@ def warm_reference(problem: dict, ref_fn, ref_dps: bool, device) -> None:
     would otherwise have them counted against the solution when it is first timed."""
     inp = first_inputs(problem, device)
     call_impl(problem, ref_fn, inp, ref_dps, device, no_grad=True)
-    if torch.cuda.is_available():
+    if not problem.get("hardware") and torch.cuda.is_available():
         torch.cuda.synchronize()
 
 
@@ -1796,6 +1813,8 @@ def apply_workload_scope(problem: dict, env=None) -> dict | None:
 def _emit(result: dict) -> None:
     if _SCOPE:
         result = {**result, "workload_scope": dict(_SCOPE)}
+    if HARDWARE is not None:
+        HARDWARE.result = result
     print("\n=== JSON ===")
     print(json.dumps(result, indent=2, allow_nan=True))
 
@@ -2256,6 +2275,9 @@ def task_error(out, ref, dtype: str) -> tuple[float, str | None]:
     if dtype in TASK_EXACT_DTYPES:
         bad = int((out != ref).sum().item())
         return (0.0, None) if bad == 0 else (math.inf, f"{bad} element(s) differ (exact dtype)")
+    if out.device.type not in ("cuda", "cpu"):
+        # Some accelerators lack float64. Compare on the host outside the timed window.
+        out, ref = out.cpu(), ref.cpu()
     x, y = out.to(torch.float64), ref.to(torch.float64)
     yf, xf = torch.isfinite(y), torch.isfinite(x)
     if bool((yf & ~xf).any()):
@@ -2320,16 +2342,26 @@ def task_correctness(problem: dict, impl, dps: bool, device, prec=None) -> tuple
         try:
             inp = task_inputs(problem, group, device, make_inputs)
         except Exception as exc:  # noqa: BLE001 -- the judge's / the file's, not the kernel's
+            if problem.get("hardware") and getattr(exc, "hardware_diagnostic", None):
+                raise
             return fail("INPUT_ERROR", f"input group {group['name']}: {type(exc).__name__}: {exc}")
         sets.append(inp)
         pristine = _precision_snapshot(prec, inp) if prec is not None and gi < PRECISION_SETS else None
         refs = call_impl(problem, judge, _clone(inp), False, device, no_grad=True)
         if why := _task_judge_error(problem, refs):
             return fail("JUDGE_ERROR", f"input group {group['name']}: {why}")
+        candidate = problem.get("hardware") and impl is HARDWARE.entry
+        if candidate:
+            HARDWARE.stage("candidate")
         try:
             outs = call_impl(problem, impl, inp, dps, device, no_grad=True)
         except Exception as exc:  # noqa: BLE001 — the implementation is foreign code
+            if problem.get("hardware") and getattr(exc, "hardware_diagnostic", None):
+                raise
             return fail("RUNTIME_ERROR", f"input group {group['name']}: {type(exc).__name__}: {exc}")
+        else:
+            if candidate:
+                HARDWARE.stage("judge")
         if (why := _lazy_output(outs)):
             return fail("REWARD_HACK", why)
         if pristine is not None:
@@ -2360,12 +2392,19 @@ def _task_side(problem: dict, sets: list, kernel, kernel_dps: bool, ref=None,
         if fn is None:
             return None
         outs = allocate_outputs(problem, device) if dps else []
+        if problem.get("hardware") and fn is HARDWARE.entry:
+            return [HARDWARE.timed_candidate(inp, outs)]
         return [lambda: fn(*inp, *outs)]
 
     groups = [g["name"] for g in task_groups(problem)]
     work = [(name, calls(kernel, kernel_dps, inp), calls(ref, ref_dps, inp))
             for name, inp in zip(groups, sets)]
-    result = timing.measure_windows_workloads(work, burn_in_s=BURN_IN_S)
+    clock = (timing.use_runtime(HARDWARE.timer)
+             if problem.get("hardware") else contextlib.nullcontext())
+    with clock:
+        result = timing.measure_windows_workloads(work, burn_in_s=BURN_IN_S)
+    if problem.get("hardware") and ref is not None:
+        HARDWARE.record(problem["_wl_name"], result)
     block = timing.workloads_performance(result)
     block["device_window_basis"] = BASIS_PLAIN
     block["leaderboard"] = {
@@ -2482,10 +2521,18 @@ def _task_calibrate(problem: dict, ref_fn, ref_dps: bool, device) -> int:
                 if why := _task_judge_error(v, refs):
                     problems.append(f"{where}: {why}")
                     continue
+                if problem.get("hardware"):
+                    HARDWARE.stage("reference")
                 outs = call_impl(v, ref_fn, inp, ref_dps, device, no_grad=True)
             except Exception as exc:  # noqa: BLE001
+                if problem.get("hardware") and getattr(exc, "hardware_diagnostic", None):
+                    raise
+                if problem.get("hardware"):
+                    HARDWARE.stage("judge")
                 problems.append(f"{where}: {type(exc).__name__}: {exc}")
                 continue
+            if problem.get("hardware"):
+                HARDWARE.stage("judge")
             for name, o, r in zip(outputs, outs, refs):
                 e, why = task_error(o, r, outputs[name]["dtype"])
                 rows.append({"shape": v["_wl_name"], "group": group["name"], "output": name,
@@ -2502,7 +2549,7 @@ def _task_calibrate(problem: dict, ref_fn, ref_dps: bool, device) -> int:
     _emit({"calibration": {"match": not problems, "problems": problems[:40],
                            "max_error": worst, "margin": TASK_TOL_MARGIN, "tolerance": tol,
                            "floor": {n: TASK_FLOOR.get(s["dtype"], 0.0) for n, s in outputs.items()},
-                           "cap": TASK_MATCH_CAP, "rows": rows[:400]}})
+                           "cap": TASK_MATCH_CAP, "rows": rows if problem.get("hardware") else rows[:400]}})
     print(f"[task] calibrate: {'MATCH' if not problems else 'NO MATCH'}; tolerance {tol}")
     return 0
 
@@ -2558,8 +2605,8 @@ def run_leaderboard_bench(argv=None, problem_path=None) -> int:
         which = "representative workload" if scope["workloads"] == "representative" else "workload"
         print(f"[leaderboard] WORKLOAD SCOPE: {which} {scope['rep']} only "
               f"(1 of {scope['of']}; {WORKLOAD_SCOPE_ENV}) — a meta reading, never a gate")
-    device = "cuda"
     suite = problem["suite"]
+    device = problem.get("device", "cuda") if suite == SUITE_TASK else "cuda"
     print(f"[leaderboard] suite={suite} ({UPSTREAM[suite]}) definition="
           f"{problem['definition']['name']} {describe_card_workloads(problem)}")
 
@@ -2596,11 +2643,15 @@ def run_leaderboard_bench(argv=None, problem_path=None) -> int:
     timed_ref = ref_fn if problem.get("time_reference", True) else None
     if timed_ref is not None and args.mode != "correctness" and \
             (problem.get("reference_impl") or {}).get("kind") not in (None, "definition"):
+        if problem.get("hardware"):
+            HARDWARE.stage("reference")
         warm_reference(problem, ref_fn, ref_dps, device)
+        if problem.get("hardware"):
+            HARDWARE.stage("judge")
     try:
         impl, dps = (ref_fn, ref_dps) if args.impl == "ref" else _impl(problem, "kernel")
     except Exception as e:  # noqa: BLE001
-        if Path(problem.get("kernel_file", "kernel.py")).suffix not in CUDA_KERNEL_SUFFIXES:
+        if problem.get("hardware") or Path(problem.get("kernel_file", "kernel.py")).suffix not in CUDA_KERNEL_SUFFIXES:
             raise
         why = f"{type(e).__name__}: {e}"
         print(f"[leaderboard] correctness: COMPILE_ERROR — {why[-6000:]}")

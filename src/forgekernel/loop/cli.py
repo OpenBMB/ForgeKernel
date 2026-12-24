@@ -57,6 +57,7 @@ from forgekernel.loop.driver import (
     BackendError,
     LoopContext,
     NoRunError,
+    RetryableMeasurementError,
     apply_window_credit,
     job_env_preflight,
     kb_read_dir,
@@ -81,6 +82,7 @@ from forgekernel.window_contract import (
 from forgekernel.loop.kb_lint import derive_reference_tokens, lint_kb_dir
 from forgekernel.loop import lang_mode
 from forgekernel.paths import operators_dir
+from forgekernel.runs import hardware_plan
 from forgekernel.submit.jobs import (STATUS_LOST, STATUS_RUNNING,
                                      STATUS_SUCCEEDED, TRANSPORT_ERROR_MARKER,
                                      clock_lock_refusal, is_job, job_log, job_status)
@@ -88,6 +90,9 @@ from forgekernel.submit.jobs import (STATUS_LOST, STATUS_RUNNING,
 # The run's outcome as the loop ends it (``stop``: target, meta_budget, infeasible, ...),
 # beside the operator tree; `forge run` reads it for its exit code.
 SUMMARY_FILE = "loop_summary.json"
+
+# External jobs may publish a new result only after a normal loop stop.
+CONFIRMABLE_STOPS = ("target", "budget", "max_iters", "meta_budget", "infeasible")
 
 # Statuses a job can still move on from. Everything else is terminal.
 _NON_TERMINAL = {STATUS_RUNNING}
@@ -492,6 +497,23 @@ class RealBackend:
                         f"job lost its runner {lost} times in a row (last: {job}); nothing "
                         f"ran to completion")
                 continue
+            if status not in _SUCCEEDED:
+                op = self._op_dir()
+                if op and hardware_plan(op.parents[1]):
+                    diag = job_status(op, job).get("diagnostic")
+                    if diag:
+                        self._clear_inflight()
+                        detail = f"{diag['code']} at {diag['stage']}: {diag['message']}"
+                        if diag["code"] == "TRANSPORT":
+                            if diag.get("retryable") and lost < self.lost_retries:
+                                lost += 1
+                                print(f"[loop] job {job}: {detail}, retrying delivery "
+                                      f"({lost}/{self.lost_retries})", flush=True)
+                                continue
+                            raise JobTransportError(detail)
+                        if diag["code"] == "MEASUREMENT" and diag.get("retryable"):
+                            raise RetryableMeasurementError(detail)
+                        raise NoRunError(detail)
             try:
                 log = self._fetch_log(job, status, task=_entry_task(mode))
             except BackendError:
@@ -509,7 +531,7 @@ class RealBackend:
                                if TRANSPORT_ERROR_MARKER in ln), TRANSPORT_ERROR_MARKER)
                 raise JobTransportError(
                     f"the job could not be delivered to {self.last_cluster or 'the GPU machine'}"
-                    f" — check the ssh alias and the host: {detail[:600]}")
+                    f" — check device availability and delivery settings: {detail[:600]}")
             return log
 
     def _op_dir(self) -> Path | None:
@@ -580,6 +602,20 @@ class RealBackend:
             pass
         return rec["log_failures"]
 
+    def _submission_matches(self, job: str, branch: str, mode: str) -> bool:
+        from forgekernel.hardware.receipts import submission, submission_file
+        from forgekernel.hardware.shared import read
+        op = self._op_dir()
+        if not op or not str(job).isdigit():
+            return False
+        try:
+            commit = subprocess.check_output(
+                ["git", "-C", str(op), "rev-parse", "--verify", "--end-of-options",
+                 branch + "^{commit}"], text=True).strip()
+            return read(submission_file(op, job)) == submission(op, job, commit, mode)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            return False
+
     def _record_inflight(self, job: str, branch: str, mode: str) -> None:
         path = self._inflight_path()
         if path is None:
@@ -600,6 +636,34 @@ class RealBackend:
         if path is not None:
             path.unlink(missing_ok=True)
 
+    def wait_for_hardware_job(self, device: str) -> None:
+        """Wait for our runner to release the device without adopting its result."""
+        from forgekernel.submit.config import load_config
+
+        path = self._inflight_path()
+        if path is None or not path.is_file():
+            return
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(record, dict):
+            return
+        job, branch, mode = (record.get(key) for key in ("job", "branch", "mode"))
+        if not all(isinstance(v, str) and v for v in (job, branch, mode)) or not job.isdigit():
+            return
+        cfg = load_config(self.op)
+        op = Path(cfg.op_dir)
+        if (cfg.exec_gpu != device or job_status(op, job).get("status") != STATUS_RUNNING
+                or record.get("cluster") != cfg.cluster
+                or not self._submission_matches(job, branch, mode)
+                or (record.get("sha") and record["sha"] != self._branch_sha(branch))):
+            return
+        print(f"[loop] waiting for {self.op} job {job} before hardware preflight", flush=True)
+        poll_until_terminal(
+            lambda: job_status(op, job).get("status"), job, poll_s=self.poll_s,
+            timeout_s=self.poll_timeout_s, now=time.time, sleep=time.sleep)
+
     def _adopt_inflight(self, branch: str, mode: str) -> str | None:
         """The recorded job id, iff it is still an answer to this exact question.
 
@@ -616,8 +680,14 @@ class RealBackend:
             rec = json.loads(path.read_text())
         except (OSError, json.JSONDecodeError):
             rec = {}
+        if not isinstance(rec, dict):
+            rec = {}
         job = rec.get("job")
+        saved_cluster = str(rec.get("cluster", ""))
+        machine = self.machine
+        external = saved_cluster.startswith("local/") or machine.startswith("local/")
         if (not job or rec.get("branch") != branch or rec.get("mode") != mode
+                or (external and (saved_cluster != machine or not self._submission_matches(job, branch, mode)))
                 or (rec.get("sha") and rec["sha"] != self._branch_sha(branch))):
             path.unlink(missing_ok=True)
             return None
@@ -647,6 +717,11 @@ class RealBackend:
                 log = res.stdout if res.returncode == 0 else ""
             except subprocess.TimeoutExpired:
                 log = ""
+        if op_dir and hardware_plan(op_dir.parent.parent) and (
+                task != "cmd" or job_status(op_dir, job).get("hardware")):
+            if not log.strip():
+                raise JobTransportError("hardware job returned no receipt")
+            return log
         if log.strip() and not archive_is_whole(log, task):
             print(f"[loop] job {job}: no closing entry line for task={task or '?'}; a "
                   f"finished job's log is final — taking it as complete ({len(log)} chars)",
@@ -1224,7 +1299,11 @@ def _harvest_only(ctx, args, root: Path, milestone: Path, oracle, cfg: dict | No
     recorded = run_kb_harvest(ctx)
     summary: dict = {"harvest_only": True, "kb_harvest": recorded}
     provenance_dir = lang_mode.provenance_dir(root, getattr(ctx, "language", None))
-    left = git_status(root, [str(ctx.kb_dir), str(milestone), str(provenance_dir)])
+    if lang_mode.platform_of(getattr(ctx, "language", None)):
+        from forgekernel.loop.harvest import plugin_changes
+        root, left = plugin_changes(ctx.language.root, ctx.kb_arch)
+    else:
+        left = git_status(root, [str(ctx.kb_dir), str(milestone), str(provenance_dir)])
     if left is None:
         print(f"[harvest] could not read git status under {root} — check it by hand")
     else:
@@ -1410,6 +1489,8 @@ def _cluster_guarded(op, baseline):
         return None
     stamped = getattr(baseline, "cluster", "")
     if not stamped:
+        if hardware_plan(operators_dir(_repo_root()).parent):
+            return None
         return baseline
     try:
         from forgekernel.submit.config import load_config
@@ -1636,7 +1717,14 @@ def _target_workloads_problems(op: str, op_dir: Path, refs) -> list[str]:
     workload NAMES are only known once an eval ran; the driver holds them
     against every KEEP (``_target_workloads_mismatch``).
     """
-    multi = bench_times_workloads(op_dir)
+    if hardware_plan(op_dir.parent.parent):
+        # The generated bench delegates to leaderboard.py. Its source cannot tell
+        # us how many shapes and groups the frozen evaluator actually measures.
+        from forgekernel.hardware.receipts import checked_contract
+        keys = checked_contract(op_dir.parent.parent, op_dir, op_dir.name)["keys"]
+        multi = len(keys) > 1
+    else:
+        multi = bench_times_workloads(op_dir)
     if multi is None:
         return []
     out = []
@@ -1790,10 +1878,16 @@ def _run_finish_monitor(ctx: LoopContext, backend, op_dir: Path, confirm: dict |
         print("[loop] correctness monitor: no green KEEP on record — nothing to monitor",
               flush=True)
         return None
+    external = lang_mode.platform_of(getattr(ctx, "language", None))
+    options = {}
+    if external:
+        from forgekernel.hardware.receipts import revoke_confirmation
+        options["on_alarm"] = lambda revision: revoke_confirmation(op_dir, revision)
     try:
         rec = monitor_mod.run(backend, sha, branch=f"{ctx.branch_prefix}-monitor",
                               op_dir=op_dir, profiles=profiles, kernel_file=kernel_file,
-                              trigger="finish", log=lambda s: print(f"[loop] {s}", flush=True))
+                              trigger="finish", log=lambda s: print(f"[loop] {s}", flush=True),
+                              **options)
     except Exception as e:  # noqa: BLE001 — advisory; the harvest below must still run
         print(f"[loop] correctness monitor: could not run ({e.__class__.__name__}: {e})",
               flush=True)
@@ -1804,6 +1898,8 @@ def _run_finish_monitor(ctx: LoopContext, backend, op_dir: Path, confirm: dict |
     summary["correctness_monitor"] = rec["status"]
     if confirm:
         confirm["correctness_monitor"] = brief
+        if external:
+            return rec  # External confirmations are committed once, after monitoring.
         out = op_dir / "best_confirmation.json"
         try:
             out.write_text(json.dumps(confirm, indent=1), encoding="utf-8")
@@ -2079,7 +2175,9 @@ def _resolve_kb_arch(flag: str | None, cfg: dict) -> str:
     _kb_arch_problem, not against a list spelled here: the trees are the list.
     """
     chosen = flag or cfg.get("loop", {}).get("kb_arch") or KB_ARCH_DEFAULT
-    if not re.fullmatch(r"[a-z][a-z0-9_]*", chosen):
+    external = cfg.get("loop", {}).get("hardware", "nvidia") != "nvidia"
+    pattern = r"[a-z][a-z0-9_-]*" if external else r"[a-z][a-z0-9_]*"
+    if not re.fullmatch(pattern, chosen):
         raise SystemExit(
             f"kb_arch must be a plain directory name like sm90 / sm100, got {chosen!r} "
             f"(--kb-arch / loop.toml [loop].kb_arch)")
@@ -2410,6 +2508,49 @@ def _main(argv: list[str] | None = None) -> int:
               f"a /goal session generates the reference first "
               f"({goal_settings.hours:g} h budget)", flush=True)
     language = _resolve_language(args.language, cfg, args.kernel_file)
+    platform = cfg.get("loop", {}).get("hardware", "nvidia")
+    folder = op_dir.parents[1]
+    try:
+        plan = hardware_plan(folder, declared=platform)
+    except (ValueError, OSError) as exc:
+        sys.stderr.write(f"[loop] invalid hardware configuration: {exc}\n")
+        return EXIT_LANGUAGE_MISMATCH
+    external = bool(plan)
+    profiles = []
+    if external:
+        from forgekernel.hardware.manager import ENVIRONMENT, resources_for
+        from forgekernel.hardware.shared import read
+        try:
+            resources = resources_for(folder, plan)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"[loop] invalid hardware resources: {exc}\n")
+            return EXIT_LANGUAGE_MISMATCH
+        opts = cfg["loop"]
+        target = dict(hardware=platform, language=language, arch=_resolve_kb_arch(args.kb_arch, cfg))
+        jobs = args.confirm_jobs if args.confirm_jobs is not None else opts.get("confirm_jobs", 3)
+        if (target != plan["target"] or jobs != plan["confirm_jobs"] or
+                _resolve_gate_window(args.gate_window, cfg) != plan["gate_window"]):
+            sys.stderr.write("[loop] target or confirmation policy differs from hardware plan\n")
+            return EXIT_LANGUAGE_MISMATCH
+        objective = plan["objective"]
+        if (opts.get("correctness_monitor", "best") != plan["monitor_policy"]
+                or opts.get("correctness_monitor_profiles", plan["monitor_profiles"])
+                != plan["monitor_profiles"]):
+            sys.stderr.write("[loop] monitor policy differs from hardware plan\n")
+            return EXIT_LANGUAGE_MISMATCH
+        args.target_ms = objective["ms"]
+        args.equivalence_ratio = objective["ratio"] or 1.0
+        language = lang_mode.ExecutionTarget.from_plan(plan, folder)
+        opts.update(hardware_instructions=resources["instructions.txt"], ncu_available=False,
+                    hardware_prompts={k.split("/")[1]: v for k, v in resources.items()
+                                      if k.startswith("prompts/")},
+                    ref_in_job=True, job_env_preflight="off", timeline_probe="off",
+                    stall_pricing=False, orch_census=False, recon_op="", ref_price_op="")
+        state = read(folder / ENVIRONMENT)
+        if state["fingerprint"]["simulated"] and not (args.dry_run or args.harvest_only):
+            sys.stderr.write("[loop] simulated devices are limited to contract tests\n")
+            return 2
+        profiles = state["profiles"]
     language_problem = lang_mode.language_problem(language, args.kernel_file)
     if language_problem and not args.dry_run:
         sys.stderr.write(f"[loop] error: {language_problem}\n")
@@ -2771,6 +2912,8 @@ def _main(argv: list[str] | None = None) -> int:
         meta_status_path=meta_status_path,
         branch_prefix=branch_prefix, target_ms=target_ms,
         language=language, gate_window=gate_window, kb_arch=kb_arch,
+        ncu_available=not external, hardware_profiles=tuple(profiles),
+        hardware_prompts=opts["hardware_prompts"] if external else {},
         ref_baseline=ref_baseline, arch_baseline=arch_baseline,
         window_contract=window_contract,
         deadline_epoch=time.time() + args.hours * 3600, backend=backend, now=time.time,
@@ -2784,7 +2927,7 @@ def _main(argv: list[str] | None = None) -> int:
         infeasible_min_diagnoses=max(1, int(
             args.min_meta_before_infeasible if args.min_meta_before_infeasible is not None
             else cfg.get("loop", {}).get("infeasible_min_diagnoses", 1))),
-        lever_pricing_rounds=(args.lever_pricing_rounds if args.lever_pricing_rounds is not None
+        lever_pricing_rounds=0 if external else (args.lever_pricing_rounds if args.lever_pricing_rounds is not None
                               else int(cfg.get("loop", {}).get("lever_pricing_rounds", 3))),
         lever_pricing_max_levers=int(cfg.get("loop", {}).get("lever_pricing_max_levers", 5)),
         reopen_requires_price=bool(cfg.get("loop", {}).get("reopen_requires_price", True)),
@@ -2812,6 +2955,7 @@ def _main(argv: list[str] | None = None) -> int:
         # reading is then node- and period-matched and becomes the parity
         # currency; the ref tree keeps the launch baseline / NCU / recon duties.
         ref_in_job=ref_in_job,
+        paired_absolute_target=external and args.target_ms is not None,
         equivalence_ratio=float(args.equivalence_ratio),
         # Suspicious-watermark confirmation margin (loop.toml [loop] watermark_margin,
         # 0 disables): a new best beyond this fraction is re-measured before it
@@ -2878,7 +3022,7 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"  kb_arch      = {ctx.kb_arch}  (reads/writes {kb_read_dir(ctx)}"
               + (f" — MISSING: {kb_arch_problem}; a real run would refuse to start)"
                  if kb_arch_problem else ")"))
-        dirty = kb_blockers(root, ctx.kb_dir)
+        dirty = [] if external else kb_blockers(root, ctx.kb_dir)
         print(f"  kb_state     = {'clean' if not dirty else f'{len(dirty)} UNCOMMITTED — a real run would refuse to start'}")
         if _status_has_records(status_path):
             fresh_state = "resume (status.jsonl has records)"
@@ -2894,9 +3038,10 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"  fresh_state  = {fresh_state}")
         print(f"  status       = {status_path}")
         print(f"  kernel_file  = {args.kernel_file}")
+        monitor_role = "required for confirmation" if external else "advisory"
         print(f"  correctness_monitor = "
               f"{cfg.get('loop', {}).get('correctness_monitor', 'best')} "
-              f"(advisory; the finish runs the card's correctness under stressed inputs)")
+              f"({monitor_role}; the finish runs the card's correctness under stressed inputs)")
         if args.agent_cmd:
             if window_problems:
                 agent_window_state = (f"200k CLAMP — {len(window_problems)} finding(s), a real run "
@@ -2955,7 +3100,9 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"  branch_pref  = {branch_prefix}")
         print(f"  agent_cmd    = {args.agent_cmd or '(none — set --agent-cmd for a real run)'}")
         print(f"  teacher_cmd  = {args.teacher_agent_cmd or '(same as agent_cmd)'}")
-        if ref_in_job:
+        if ctx.paired_absolute_target:
+            print(f"  ref_in_job   = True  (paired candidate median <= {target_ms:g} ms)")
+        elif ref_in_job:
             print(f"  ref_in_job   = True  (same-job ratio is the parity currency; "
                   f"equivalence {args.equivalence_ratio})")
         print(f"  oracle_mode  = {oracle_mode}")
@@ -3025,7 +3172,7 @@ def _main(argv: list[str] | None = None) -> int:
     # Each mode guards its own KB root and its own provenance (lang_mode): a CUDA
     # run's unharvested recipe does not hold up a CuTe DSL run, nor the reverse.
     provenance_dir = lang_mode.provenance_dir(root, getattr(ctx, "language", None))
-    blockers = kb_blockers(root, ctx.kb_dir) + [
+    blockers = [] if external else kb_blockers(root, ctx.kb_dir) + [
         c for c in kb_blockers(root, provenance_dir)
         if not c.path.startswith("docs/kb-provenance/gaps/")
         and lang_mode.owns_provenance(c.path, ctx.language)]
@@ -3117,7 +3264,11 @@ def _main(argv: list[str] | None = None) -> int:
     confirm_jobs = args.confirm_jobs if args.confirm_jobs is not None else \
         int(cfg.get("loop", {}).get("confirm_jobs", 3))
     confirm = None
-    if confirm_jobs > 0:
+    if external:
+        summary["confirmation"] = "unconfirmed"
+    failed = (summary.get("stop") not in CONFIRMABLE_STOPS if external
+              else summary.get("stop") in ("agent_failed", "backend_error"))
+    if confirm_jobs > 0 and not (external and failed):
         # A same-job parity stop named its own sha (not necessarily the absolute
         # best) and already bought same-period samples of it: confirm THAT sha,
         # counting those samples, or the report would carry a different sha —
@@ -3126,11 +3277,12 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             confirm = run_best_confirmation(
                 ctx, jobs=confirm_jobs, ref=paired.get("sha"),
-                seed_samples=paired.get("samples"))
+                seed_samples=paired.get("samples"),
+                **({"max_extra": plan["max_extra_jobs"]} if external else {}))
         except Exception as e:
             print(f"[loop] confirm: stage failed ({e}) — continuing to harvest", flush=True)
             confirm = None
-        if confirm and "median_ratio" not in confirm:
+        if confirm and not external and "median_ratio" not in confirm:
             # No same-job ratio came back (out-of-job ref, target-ms-only, or a
             # bench that produced no in-job ref reading), so the ratio must be
             # median-vs-median: re-anchor the ref through its own channel NOW —
@@ -3179,14 +3331,24 @@ def _main(argv: list[str] | None = None) -> int:
                 summary["confirm"]["credited_ratio"] = credit["credited_ratio"]
             summary["confirm"]["n"] = len(confirm["jobs"])
             summary["confirm"]["sha"] = confirm["sha"][:10]
-            out = op_dir / "best_confirmation.json"
-            out.write_text(json.dumps(confirm, indent=1), encoding="utf-8")
-            print(f"[loop] confirm: archived -> {out}", flush=True)
+            if not external:
+                out = op_dir / "best_confirmation.json"
+                out.write_text(json.dumps(confirm, indent=1), encoding="utf-8")
+                print(f"[loop] confirm: archived -> {out}", flush=True)
     # Correctness monitor on the sha the run's claim rests on: the card's own
     # correctness task under fresh seeds and reshaped inputs, plus a watch on the
     # kernel's outputs (forgekernel.monitor). Advisory: it is recorded next to the
     # confirmation and in correctness_monitor.jsonl, and costs nothing else.
-    if mon_policy == "best" and summary.get("stop") != "backend_error":
+    if external:
+        if confirm:
+            from forgekernel.hardware.receipts import finish_confirmation
+            record = _run_finish_monitor(ctx, backend, op_dir, confirm, summary, mon_profiles,
+                                         args.kernel_file)
+            if finish_confirmation(op_dir, plan, confirm, record):
+                summary["confirmation"] = "confirmed"
+            else:
+                summary.pop("confirm", None)
+    elif mon_policy == "best" and summary.get("stop") != "backend_error":
         _run_finish_monitor(ctx, backend, op_dir, confirm, summary, mon_profiles,
                             args.kernel_file)
     # kb-tripwire settlement: before scanning for harvest, give the expensive probe
@@ -3195,7 +3357,7 @@ def _main(argv: list[str] | None = None) -> int:
     # or backend — the write-up needs a working agent. run_kb_harvest itself never
     # raises (total internal catch): nothing may stand between the run and the
     # harvest report below.
-    if summary.get("stop") not in ("agent_failed", "backend_error"):
+    if not failed:
         recorded = run_kb_harvest(ctx)
         if recorded:
             summary["kb_harvest"] = recorded
@@ -3215,7 +3377,11 @@ def _main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001 — bookkeeping, never the run's fate
         print(f"[loop] gap queue unavailable ({e.__class__.__name__}: {e})", flush=True)
     # The teacher wrote into this tree; the driver only ever commits the workspace.
-    left = git_status(root, [str(ctx.kb_dir), str(milestone), str(provenance_dir)])
+    if lang_mode.platform_of(getattr(ctx, "language", None)):
+        from forgekernel.loop.harvest import plugin_changes
+        root, left = plugin_changes(ctx.language.root, ctx.kb_arch)
+    else:
+        left = git_status(root, [str(ctx.kb_dir), str(milestone), str(provenance_dir)])
     if left is None:
         print(f"[harvest] could not read git status under {root} — check it by hand")
     else:
@@ -3228,7 +3394,7 @@ def _main(argv: list[str] | None = None) -> int:
     (op_dir / SUMMARY_FILE).write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
     records = status_path.read_text().count("\n")
     print(f"[loop] status.jsonl now has {records} records at {status_path}")
-    return 0
+    return 2 if external and failed else 0
 
 
 if __name__ == "__main__":

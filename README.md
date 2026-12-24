@@ -86,6 +86,8 @@ Show me the plan it prints.
 
 ## Quick Start
 
+Local PyTorch accelerators can be integrated through [external hardware plugins](docs/hardware-plugins.md). Use `forge --list-hardware` to list registrations. The instructions below cover the built-in NVIDIA workflow.
+
 **Requirements.** The machine you run `forge` on: Linux or macOS, Python ≥ 3.11, git, and the
 [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) CLI (logged in, or an
 `ANTHROPIC_API_KEY`); tmux if a task has no reference. The GPU machine (the same one, or an ssh

@@ -1,5 +1,8 @@
 """forge -- ForgeKernel's command line (forge --version prints the version).
 
+  forge --list-hardware               -> list installed hardware plugins
+  forge --check-hardware NAME         -> check plugin and inventory
+  forge --test-hardware NAME          -> test a plugin (--level static|worker|device)
   forge init <op>                      -> tasks/<op>/ from tasks/_template/
   forge init <op> --leaderboard <suite> --dataset ... --definition ... [--workload ...]
                                        -> a task that IS one board problem
@@ -50,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"forgekernel {__version__}")
         return 0
+    if argv[0] in ("--list-hardware", "--check-hardware", "--test-hardware"):
+        from forgekernel.hardware.testing import main as hardware_main
+        return hardware_main(argv)
     if argv and argv[0] in ("init", "new", "run", "status", "harvest", "export"):
         from forgekernel.launch import COMMANDS
 

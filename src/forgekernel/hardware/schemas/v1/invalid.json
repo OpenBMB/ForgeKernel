@@ -1,0 +1,21 @@
+{
+  "api_major": 1,
+  "api_minor": 0,
+  "min_core_minor": 0,
+  "name": "example",
+  "release": "0.4.0",
+  "targets": [
+    {
+      "arch": "v1",
+      "language": "native",
+      "kernel_file": "../kernel.src",
+      "build": "native",
+      "artifact_type": "shared_library",
+      "tensor_abi": "torch",
+      "timings": ["device", "e2e"],
+      "modes": ["source"],
+      "delivery": ["local"],
+      "profiles": ["timeline", "counters"]
+    }
+  ]
+}
