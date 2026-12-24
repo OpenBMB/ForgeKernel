@@ -1,6 +1,6 @@
 # Audit the first milestone
 
-Compare {MILESTONE_PATH} with the implementation in {KERNEL_FILE} and the source at {ORACLE}. Review the recorded trajectory in {STATUS_JSONL} and check correctness, paired {GATE_WINDOW} timing and available observations. Keep the source private. Do not edit files. Report missing evidence explicitly. Use OK only when the foundation agrees with the declared plan.
+Compare {MILESTONE_PATH}, {KERNEL_FILE} and {ORACLE}. Check {STATUS_JSONL} for correctness, paired {GATE_WINDOW} timings and observations. Report missing evidence. Keep the source private and leave files unchanged. Use OK only if the foundation matches the plan.
 
 ```
 cause_class: OK | G1 | G2 | G3 | G4 | R1 | R2

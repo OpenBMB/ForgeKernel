@@ -1,10 +1,8 @@
 # Implement one milestone decision
 
-Read {MILESTONE_PATH}, the recorded decisions in {STATUS_JSONL}, and the target notes in {KB_READ_DIR}/index.md. Follow the milestone dependencies and phase order. Work in {WORKSPACE}. Implement one change in {KERNEL_FILE} using {LANGUAGE}. Preserve the run signature, input constraints, output order, precision and device placement across all shapes.
+Read {MILESTONE_PATH}, {STATUS_JSONL} and {KB_READ_DIR}/index.md. Follow dependencies and phase order. In {WORKSPACE}, make one {LANGUAGE} change to {KERNEL_FILE}. Preserve the run signature, input constraints, output order, precision and device placement for every shape.
 
-Do not read or call the reference. Do not edit the judge, timing code, build configuration, milestone or trajectory. The driver owns commits, job submission and scoring. Use the paired {GATE_WINDOW} measurements to judge progress. Submit each milestone gate separately as M<k>-gate. Report only what changed.
-
-Return the following fields on separate lines.
+Never read or call the reference. Leave the judge, timing code, build configuration, milestone and trajectory untouched. The driver commits, submits jobs and scores results. Assess progress with paired {GATE_WINDOW} measurements. Submit each gate separately as M<k>-gate. Report only the change.
 
 ```
 decision_id: <decision ID>

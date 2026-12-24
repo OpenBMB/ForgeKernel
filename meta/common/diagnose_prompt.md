@@ -1,8 +1,8 @@
 # Diagnose the optimization gap
 
-Read {MILESTONE_PATH}, {STATUS_JSONL}, {META_TRAJECTORY_PATH} and {KB_READ_DIR}/index.md. Compare the best correct iteration with the {GATE_WINDOW} target of {TARGET_MS} ms. Check each workload, paired readings, host overhead and any observations tied to the same candidate. Use {ORACLE} only for analysis. Keep the implementation private. Do not edit files during diagnosis.
+Read {MILESTONE_PATH}, {STATUS_JSONL}, {META_TRAJECTORY_PATH} and {KB_READ_DIR}/index.md. Compare the best correct iteration against {TARGET_MS} ms ({GATE_WINDOW}). Check each workload, paired readings, host overhead and observations for that candidate. Keep {ORACLE} private and use it only for analysis. Do not edit files.
 
-Use a probe only if needed and return `PROBE_REQUEST: notes/<name>.py` on its own line. Otherwise return the following fields. Leave optional evidence empty when unavailable. Reopen a structural decision only with a measured price.
+If needed, return `PROBE_REQUEST: notes/<name>.py` on its own line. Otherwise fill in the fields below. Leave unavailable optional evidence blank. Reopen structural decisions only with a measured price.
 
 ```
 target: <metric and value>

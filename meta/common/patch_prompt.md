@@ -1,6 +1,6 @@
 # Revise the milestone
 
-Read {DIAGNOSIS_PATH} and change only {MILESTONE_PATH}. Follow section 9 of {META_MILESTONE_PATH} and {MILESTONES_TEMPLATE_PATH}. Preserve validated decisions and their IDs. Keep the dependency graph, phase order, gates and worked example consistent. Require a measured price for structural changes. Do not include source code, private identifiers or reference paths.
+Read {DIAGNOSIS_PATH}. Edit only {MILESTONE_PATH} following section 9 of {META_MILESTONE_PATH} and {MILESTONES_TEMPLATE_PATH}. Preserve validated decisions and IDs. Keep dependencies, phase order, gates and the worked example consistent. Require a measured price for structural changes. Exclude source code, private identifiers and reference paths.
 
 ```
 patch_class: additive | structural | split | kb-example

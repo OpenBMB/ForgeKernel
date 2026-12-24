@@ -1,8 +1,8 @@
 # Distill an implementation plan
 
-Read the task and the source at {ORACLE}. Write the milestone to {MILESTONE_PATH}. Follow section 9 of {META_MILESTONE_PATH} and the structure of {MILESTONES_TEMPLATE_PATH}. Include sections 0 through 6 and a worked example. Give each decision an ID, prerequisites, mechanism, verification method and measurable acceptance criterion. Use a phase order and independent gates. Cover every shape and input group.
+Read the task and {ORACLE}. Write {MILESTONE_PATH} using section 9 of {META_MILESTONE_PATH} and {MILESTONES_TEMPLATE_PATH}. Include sections 0–6, a worked example, phase order and independent gates. For each decision specify its ID, prerequisites, mechanism, verification and measurable acceptance criterion. Cover every shape and input group.
 
-The student implements {KERNEL_FILE} in {LANGUAGE} on {KB_ARCH}. Describe decisions and constraints without copying implementation bodies, source identifiers or paths. Keep source-specific notes out of the student workspace and knowledge base. Cite only supported capabilities from {KB_READ_DIR}/index.md. Mark measured values and estimates separately. Explain any unavailable evidence.
+Plan for {KERNEL_FILE} in {LANGUAGE} on {KB_ARCH}. Keep implementation bodies, source identifiers, paths and private notes out of student materials and the knowledge base. Cite only capabilities supported by {KB_READ_DIR}/index.md. Distinguish estimates from measurements and explain missing evidence.
 
 The {GATE_WINDOW} target is {TARGET_MS} ms. Use the recorded baseline and paired measurements.
 {REF_BASELINE}
