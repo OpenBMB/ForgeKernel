@@ -14,7 +14,7 @@ branch = "TODO"                 # the operator's working branch
 entry_script = "gpu_entry.sh"
 
 [exec]
-gpu = "0"                       # CUDA device index
+gpu = "0"                       # physical device index
 # host = "my-gpu-box"           # ssh delivery: an ssh alias that logs in without a prompt
 # workdir = "/tmp/forgekernel"  # ssh delivery: an absolute directory on the host
 # env_file = "/opt/env.sh"      # optional: sourced before every job on the host

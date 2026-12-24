@@ -109,6 +109,8 @@ of this statically at ``loop start``).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import inspect
 import math
 import statistics
@@ -116,6 +118,19 @@ import time
 import warnings
 
 import torch
+
+_runtime = ContextVar("timing_runtime", default=torch.cuda)
+
+
+@contextmanager
+def use_runtime(runtime):
+    """Select a torch-compatible event clock for this measurement only."""
+    token = _runtime.set(runtime)
+    try:
+        yield
+    finally:
+        _runtime.reset(token)
+
 
 WARMUP_ITERS = 20
 E2E_ITERS = 50        # per-call samples; median reported
@@ -141,15 +156,15 @@ def time_e2e(fn, *, warmup: int = WARMUP_ITERS, iters: int = E2E_ITERS) -> list[
     """Per-call latency samples in ms (host tax included). Median is the reading."""
     for _ in range(warmup):
         fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    stop = torch.cuda.Event(enable_timing=True)
+    _runtime.get().synchronize()
+    start = _runtime.get().Event(enable_timing=True)
+    stop = _runtime.get().Event(enable_timing=True)
     samples = []
     for _ in range(iters):
         start.record()
         fn()
         stop.record()
-        torch.cuda.synchronize()
+        _runtime.get().synchronize()
         samples.append(start.elapsed_time(stop))
     return samples
 
@@ -168,16 +183,16 @@ def time_device(fn, *, warmup: int = WARMUP_ITERS, batch: int = DEVICE_BATCH,
     """
     for _ in range(warmup):
         fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    stop = torch.cuda.Event(enable_timing=True)
+    _runtime.get().synchronize()
+    start = _runtime.get().Event(enable_timing=True)
+    stop = _runtime.get().Event(enable_timing=True)
     samples = []
     for _ in range(reps):
         start.record()
         for _ in range(batch):
             fn()
         stop.record()
-        torch.cuda.synchronize()
+        _runtime.get().synchronize()
         samples.append(start.elapsed_time(stop) / batch)
     return samples
 
@@ -194,12 +209,12 @@ def time_host_enqueue(fn, *, warmup: int = WARMUP_ITERS,
     """
     for _ in range(warmup):
         fn()
-    torch.cuda.synchronize()
+    _runtime.get().synchronize()
     t0 = time.perf_counter()
     for _ in range(iters):
         fn()
     elapsed_ms = (time.perf_counter() - t0) * 1e3 / max(1, iters)
-    torch.cuda.synchronize()   # drain what the loop queued; outside the clock
+    _runtime.get().synchronize()   # drain what the loop queued; outside the clock
     return elapsed_ms
 
 
@@ -225,7 +240,7 @@ def run_prep(prep) -> dict:
     if not isinstance(saved, dict) or not all(isinstance(k, str) for k in saved):
         raise TypeError("prep() must return a dict {name: tensor}; the names are the "
                         "symmetrized inputs declared in window.toml")
-    torch.cuda.synchronize()
+    _runtime.get().synchronize()
     return saved
 
 
@@ -297,7 +312,7 @@ class _Prep:
         return lambda: fn(self.saved)
 
     def block(self) -> dict:
-        torch.cuda.synchronize()
+        _runtime.get().synchronize()
         return {"outputs": describe_saved(self.snapshot),
                 "mutated": mutated_saved(self.saved, self.snapshot),
                 **time_prep(self.prep)}
@@ -419,9 +434,15 @@ def burn_in(fn, *, seconds: float = BURN_IN_S,
     while time.perf_counter() - t0 < seconds:
         for _ in range(calls_per_round):
             fn()
-        torch.cuda.synchronize()
+        _runtime.get().synchronize()
         rounds += 1
     return rounds
+
+
+def _stage(name):
+    marker = getattr(_runtime.get(), "stage", None)
+    if marker is not None:
+        marker(name)
 
 
 def _burn_in_with(fn, prep, seconds: float) -> int:
@@ -431,6 +452,7 @@ def _burn_in_with(fn, prep, seconds: float) -> int:
     every window and is never reported."""
     if seconds <= 0:
         return 0
+    _stage("candidate")
     call, _state = _bind_prep(fn, prep)
     return burn_in(call, seconds=seconds)
 
@@ -459,6 +481,10 @@ def _mirrored(first: dict, second: dict) -> dict:
     does. ``device_readings_ms`` keeps both raw readings for the job log.
     """
     out = dict(first)
+    if _runtime.get() is not torch.cuda:
+        for name, key in (("e2e_ms", "median_ms"), ("host_enqueue_ms_pair", "host_enqueue_ms"),
+                          ("device_ms", "device_median_ms")):
+            out[name] = [first[key], second[key]]
     readings = [first["device_median_ms"], second["device_median_ms"]]
     out["device_median_ms"] = sum(readings) / 2.0
     out["device_readings_ms"] = readings
@@ -498,10 +524,12 @@ def measure_paired(kernel_fns, ref_fns=None, *, prep=None,
     ref_first = ref_error = None
     if refs:
         try:
+            _stage("reference")
             ref_first = _measure_side(refs, prep)
             order.append("ref")
         except Exception as exc:  # noqa: BLE001 — the reference is a foreign callable
             ref_error = f"{type(exc).__name__}: {exc}"
+    _stage("candidate")
     kernel_first = _measure_side(kernels, prep)
     order.append("kernel")
     kernel_second = _measure_side(kernels, prep)
@@ -509,11 +537,13 @@ def measure_paired(kernel_fns, ref_fns=None, *, prep=None,
     ref_second = None
     if ref_first is not None:
         try:
+            _stage("reference")
             ref_second = _measure_side(refs, prep)
             order.append("ref")
         except Exception as exc:  # noqa: BLE001
             ref_error = f"{type(exc).__name__}: {exc}"
 
+    _stage("timing")
     ref = None
     if ref_first is not None and ref_second is not None:
         ref = _mirrored(ref_first, ref_second)

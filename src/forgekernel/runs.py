@@ -23,7 +23,8 @@ import secrets
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+import tempfile
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from forgekernel.paths import repo_root
@@ -43,6 +44,33 @@ STATUS_FAILED = "failed"
 
 class RunError(ValueError):
     pass
+
+
+def hardware_plan(folder: Path, *, declared: str | None = None) -> dict:
+    """Resolve a run's frozen target. Standalone cards and legacy runs default to NVIDIA.
+
+    Only a run record can designate a plugin run. A stray plan file is inert, while
+    a partial declaration or a conflicting task/card must fail before dispatch.
+    """
+    try:
+        record = json.loads((folder / RUN_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        record = {}
+    if not isinstance(record, dict):
+        raise RunError("invalid run record")
+    if "hardware_protocol" not in record and "hardware_plan_sha256" not in record:
+        if declared not in (None, "nvidia"):
+            raise RunError("missing frozen hardware plan")
+        return {}
+
+    from forgekernel.hardware.manager import load_plan
+    try:
+        plan = load_plan(folder, record=record)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise RunError(f"missing or modified hardware plan: {exc}") from exc
+    if declared is not None and plan["target"]["hardware"] != declared:
+        raise RunError("hardware does not match the frozen plan")
+    return plan
 
 
 def runs_root() -> Path:
@@ -102,6 +130,26 @@ def new_run(task, *, root: Path | None = None, machine=None, now=time.time) -> R
     """Create ``<root>/<task>_<id>/`` with the task snapshotted into it."""
     root = Path(root) if root is not None else runs_root()
     root.mkdir(parents=True, exist_ok=True)
+    external = getattr(task, "hardware", "nvidia") != "nvidia"
+    if external:
+        from forgekernel.hardware.manager import HardwareManager
+        if machine and machine.delivery != "local":
+            raise RunError("hardware plugins require local delivery")
+        plan, resources = HardwareManager(task.hardware).resolve(
+            task.language, task.arch, freeze=True, timing=task.target.timing,
+            objective=asdict(task.target))
+        # Export can reconstruct a task even if the model configuration has been removed.
+        plan["task_defaults"] = dict(budget=asdict(task.budget),
+                                     teacher=asdict(task.teacher), student=asdict(task.student))
+        with tempfile.TemporaryDirectory(dir=root, prefix=".staging-") as stage:
+            run = _create_run(task, Path(stage), machine, now, plan, resources)
+            final = root / run.name
+            run.dir.rename(final)
+            return Run(dir=final, task_name=task.name, id=run.id)
+    return _create_run(task, root, machine, now)
+
+
+def _create_run(task, root, machine, now, plan=None, resources=None):
     stamp = time.strftime("%y%m%d-%H%M%S", time.localtime(now()))
     for _ in range(8):
         rid = f"{stamp}-{secrets.token_hex(2)}"
@@ -126,6 +174,24 @@ def new_run(task, *, root: Path | None = None, machine=None, now=time.time) -> R
                      "host": machine.remote_host or None} if machine is not None else None),
         "status": STATUS_CREATED,
     }
+    if plan:
+        from forgekernel.hardware.manager import PLAN, select_device
+        from forgekernel.hardware.shared import digest, write
+        rec["hardware_protocol"] = plan["protocol"]
+        rec["hardware_plan_sha256"] = digest(plan)
+        if machine:
+            rec["machine"]["gpu"] = select_device(task.hardware, machine)
+        write(d / PLAN, plan)
+        for name, content in resources.items():
+            path = d / "hardware/resources" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode())
+            path.chmod(0o444)
+        knowledge = d / "hardware/knowledge"
+        shutil.copytree(d / "hardware/resources/kb", knowledge / "hw_kb" / task.arch)
+        shutil.copyfile(repo_root() / "meta/common/recipe.md", knowledge / "hw_kb/TEMPLATE.md")
+        for p in (knowledge / "hw_kb").rglob("*.md"):
+            p.chmod(0o644)
     _write_json(d / RUN_FILE, rec)
     return Run(dir=d, task_name=task.name, id=rid)
 

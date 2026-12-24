@@ -6,7 +6,7 @@ machine's ``local.env``:
 
 * ``[repo] delivery`` -- ``local`` (this machine) or ``ssh`` (one ssh host);
   ``branch`` -- the tree's branch a job runs; ``entry_script`` -- gpu_entry.sh;
-* ``[exec]`` -- ``gpu`` (the CUDA device index), and for ssh ``host`` (an ssh alias that
+* ``[exec]`` -- ``gpu`` (the physical device index), and for ssh ``host`` (an ssh alias that
   logs in without a prompt), ``workdir`` (an absolute directory on the host) and an
   optional ``env_file`` the job sources first;
 * ``[job] timeout`` -- seconds one gpu_entry task may take;
@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from forgekernel.paths import operators_dir
+from forgekernel.runs import hardware_plan
 
 DELIVERIES = ("local", "ssh")
 
@@ -47,12 +48,17 @@ class SubmitConfig:
     exec_workdir: str = ""
     exec_env_file: str = ""
     exec_gpu: str = "0"
+    hardware: str = "nvidia"
 
     @property
     def cluster(self) -> str:
         """Where this tree's jobs run ("local", or the ssh host): readings taken on two
         machines are not compared as one."""
-        return self.exec_host if self.delivery == "ssh" else "local"
+        host = self.exec_host if self.delivery == "ssh" else "local"
+        if self.hardware == "nvidia":
+            return host
+        from forgekernel.hardware.receipts import comparison_key
+        return f"{host}/{self.hardware}/{comparison_key(Path(self.op_dir).parents[1])}"
 
 
 def _repo_root() -> Path:
@@ -92,7 +98,14 @@ def load_config(op: str, base_dir: str | Path | None = None) -> SubmitConfig:
     if delivery == "ssh" and (not host or not workdir.startswith("/")):
         raise ValueError(f"{main}: ssh delivery needs [exec] host and an absolute "
                          f"[exec] workdir")
+    platform = ex.get("hardware", "nvidia")
+    if not isinstance(platform, str):
+        raise ValueError("invalid hardware name")
+    hardware_plan(op_dir.parents[1], declared=platform)
+    if platform != "nvidia" and delivery != "local":
+        raise ValueError("hardware plugins require local delivery for the device inventory")
     return SubmitConfig(
+        hardware=platform,
         branch=repo["branch"],
         entry_script=repo.get("entry_script", "gpu_entry.sh"),
         env={str(k): str(v) for k, v in data.get("env", {}).items()},

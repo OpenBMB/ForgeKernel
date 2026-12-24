@@ -29,6 +29,7 @@ import sys
 import time
 from pathlib import Path
 
+from forgekernel.runs import hardware_plan
 from forgekernel.submit.config import SubmitConfig
 
 JOBS_DIRNAME = ".jobs"
@@ -147,6 +148,28 @@ def job_status(op_dir: Path, job_id: str) -> dict:
 
 def job_log(op_dir: Path, job_id: str) -> str:
     try:
+        plan = hardware_plan(Path(op_dir).parent.parent)
+    except (OSError, ValueError) as exc:
+        return f"{TRANSPORT_ERROR_MARKER} invalid hardware evidence: {exc}"
+    if plan:
+        from forgekernel.hardware.receipts import read_receipt, render_result
+        rec = job_status(op_dir, job_id)
+        if rec.get("status") == STATUS_SUCCEEDED and not rec.get("command"):
+            try:
+                return render_result(read_receipt(op_dir, job_id))
+            except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                return f"{TRANSPORT_ERROR_MARKER} invalid hardware evidence: {exc}"
+        if rec.get("status") == STATUS_FAILED and not rec.get("command"):
+            if diag := rec.get("diagnostic"):
+                kind = diag["code"]
+                marker = TRANSPORT_ERROR_MARKER if kind == "TRANSPORT" else f"[hardware] {kind}"
+                return f"{marker} {diag['stage']}: {diag['message']}"
+            try:
+                detail = log_path(op_dir, job_id).read_text(errors="replace")[-1000:]
+            except OSError:
+                detail = "no diagnostics"
+            return f"{TRANSPORT_ERROR_MARKER} {detail}"
+    try:
         return log_path(op_dir, job_id).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
@@ -167,13 +190,28 @@ def stop_job(op_dir: Path, job_id: str) -> bool:
     return True
 
 
+def prepare_submission(cfg: SubmitConfig, mode: str, branch: str) -> tuple[str, str]:
+    """Allocate a job and pin the plugin request before starting any runner."""
+    op_dir = Path(cfg.op_dir)
+    if cfg.hardware != "nvidia":
+        branch = subprocess.check_output(
+            ["git", "-C", str(op_dir), "rev-parse", "--verify", "--end-of-options",
+             branch + "^{commit}"], text=True).strip()
+    jid = alloc_job_id(op_dir)
+    if cfg.hardware != "nvidia":
+        from forgekernel.hardware.receipts import submission, submission_file
+        from forgekernel.hardware.shared import write
+        write(submission_file(op_dir, jid), submission(op_dir, jid, branch, mode))
+    return jid, branch
+
+
 def spawn_runner(cfg: SubmitConfig, mode: str, branch: str) -> str:
     """Detach a runner for one mode of ``branch``; returns the new job id.
 
     The runner re-execs ``forgekernel.submit <op> _run`` in its own session so it
     survives the submitting process (the loop submits and then polls)."""
     op_dir = Path(cfg.op_dir)
-    jid = alloc_job_id(op_dir)
+    jid, branch = prepare_submission(cfg, mode, branch)
     with open(job_dir(op_dir, jid) / "runner.log", "w") as runner_log:
         proc = subprocess.Popen(
             [sys.executable, "-m", "forgekernel.submit", op_dir.name, "_run", jid,
@@ -190,6 +228,7 @@ def runner_main(cfg: SubmitConfig, job_id: str, mode: str, branch: str) -> int:
 
     op_dir = Path(cfg.op_dir)
     status = STATUS_FAILED
+    runner = None
     log_path(op_dir, job_id).parent.mkdir(parents=True, exist_ok=True)
     # SIGTERM (`submit stop`) must become SystemExit so the finally below still writes a
     # verdict: a stopped job with none would read back as Lost and be resubmitted.
@@ -197,7 +236,9 @@ def runner_main(cfg: SubmitConfig, job_id: str, mode: str, branch: str) -> int:
     try:
         with open(log_path(op_dir, job_id), "a", encoding="utf-8") as lf:
             try:
-                status = DirectRunner(cfg).run_mode(branch, mode, lf)
+                runner = DirectRunner(cfg)
+                runner.job_id = job_id
+                status = runner.run_mode(branch, mode, lf)
             except SystemExit:
                 lf.write("[jobs] runner stopped (SIGTERM) -- recorded as Failed so nothing "
                          "resubmits it\n")
@@ -208,6 +249,13 @@ def runner_main(cfg: SubmitConfig, job_id: str, mode: str, branch: str) -> int:
     finally:
         res = result_path(op_dir, job_id)
         tmp = res.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"id": int(job_id), "status": status}), encoding="utf-8")
+        result = {"id": int(job_id), "status": status}
+        if cfg.hardware != "nvidia" and mode.startswith("cmd:python3 notes/"):
+            result["command"] = True
+        if runner and getattr(runner, "diagnostic", None) and status == STATUS_FAILED:
+            result["diagnostic"] = runner.diagnostic
+        if runner and getattr(runner, "receipt", None) and status == STATUS_SUCCEEDED:
+            result["hardware"] = runner.receipt
+        tmp.write_text(json.dumps(result), encoding="utf-8")
         tmp.replace(res)
     return 0 if status == STATUS_SUCCEEDED else 1

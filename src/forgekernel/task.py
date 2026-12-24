@@ -12,7 +12,8 @@
 ``task.toml``::
 
     [task]
-    language = "cutedsl"            # cutedsl | cuda
+    hardware = "nvidia"             # default, or a registered local hardware name
+    language = "cutedsl"            # cutedsl | cuda, or pytorch on a plugin
     arch     = "sm100"              # target GPU; also picks hw_kb/<language>/<arch>/
 
     [reference]                     # leave the whole table out: a /goal session writes one
@@ -107,7 +108,7 @@ _MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 
 # Every key each table may hold; anything else is a mistake, not an extension point.
 _KEYS = {
-    "task": {"language", "arch"},
+    "task": {"language", "arch", "hardware"},
     "reference": {"run", "source", "blackbox", "deny", "deny_urls", "deny_modules"},
     "target": {"ratio", "ms", "timing"},
     "agent.role": {"backend", "provider", "model", "effort", "timeout_s"},
@@ -209,6 +210,13 @@ class Task:
     budget: Budget
     notes: tuple = field(default=())   # non-fatal remarks worth printing at launch
     leaderboard: Leaderboard | None = None
+    hardware: str = "nvidia"
+    hardware_plan: dict = field(default_factory=dict)
+    hardware_resources: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def hardware_instructions(self):
+        return self.hardware_resources.get("instructions.txt", "")
 
     @property
     def mode(self) -> str:
@@ -222,11 +230,14 @@ class Task:
 
     @property
     def loop_language(self) -> str:
+        if self.hardware != "nvidia":
+            return self.language
         return LOOP_LANGUAGE[self.language]
 
 
 def load_task(task_dir: str | Path, *, kb_root: Path | None = None,
-              name: str | None = None) -> Task:
+              name: str | None = None, frozen: Path | None = None,
+              resolve: bool = True, offline: bool = False) -> Task:
     """Read and validate ``task_dir``; raise TaskError listing every problem.
 
     ``kb_root`` is where the hardware knowledge bases live (the repository by default):
@@ -245,21 +256,46 @@ def load_task(task_dir: str | Path, *, kb_root: Path | None = None,
 
     own = _read_toml(d / TASK_FILE, problems)
     _unknown_keys(own, problems)
-    cfg = merge_config(read_global_config(problems), own)
+    # Hardware selection belongs to the task, never to machine-wide defaults.
+    declared = _table(own, "task", problems).get("hardware")
+    plan, resources = {}, {}
+    if frozen:
+        from forgekernel.runs import hardware_plan
+        try:
+            plan = hardware_plan(frozen, declared=declared)
+            if plan:
+                from forgekernel.hardware.manager import resources_for
+                resources = resources_for(frozen, plan)
+                if not plan.get("objective") or "task_defaults" not in plan:
+                    raise ValueError("missing frozen task settings, create a new run")
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise TaskError(d, [f"hardware: {exc}"]) from exc
+    platform = plan["target"]["hardware"] if plan else ("nvidia" if declared is None else declared)
+    cfg = dict(own) if offline and plan else merge_config(read_global_config(problems), own)
+    if plan:
+        cfg["target"] = plan["objective"]
+        cfg["task"] = {**plan["target"], **cfg.get("task", {})}
 
     t = _table(cfg, "task", problems)
     language = t.get("language")
-    if language not in LANGUAGES:
-        problems.append(f"[task] language must be one of {list(LANGUAGES)}, got {language!r}")
     arch = t.get("arch")
-    if not isinstance(arch, str) or not re.match(r"^sm\d+[a-z]?$", arch or ""):
-        problems.append(f"[task] arch must name a GPU architecture such as \"sm90\" or "
-                        f"\"sm100\", got {arch!r}")
-    elif language in LANGUAGES:
-        kb = _kb_dir(kb_root, language, arch)
-        if not kb.is_dir():
-            problems.append(f"[task] arch = {arch!r}: there is no hardware knowledge base for "
-                            f"{language} on it ({kb} is missing)")
+    if platform != "nvidia":
+        if not all(isinstance(v, str) and re.fullmatch("[a-z][a-z0-9_-]{0,63}", v)
+                   for v in (platform, language, arch)):
+            problems.append("invalid [task] hardware, language or arch")
+        if "leaderboard" in cfg:
+            problems.append("hardware plugins do not support leaderboard tasks")
+    else:
+        if language not in LANGUAGES:
+            problems.append(f"[task] language must be one of {list(LANGUAGES)}, got {language!r}")
+        if not isinstance(arch, str) or not re.fullmatch(r"sm\d+[a-z]?", arch):
+            problems.append(f"[task] arch must name a GPU architecture such as \"sm90\" or "
+                            f"\"sm100\", got {arch!r}")
+        elif language in LANGUAGES:
+            kb = _kb_dir(kb_root, language, arch)
+            if not kb.is_dir():
+                problems.append(f"[task] arch = {arch!r}: there is no hardware knowledge base for "
+                                f"{language} on it ({kb} is missing)")
 
     board = _read_leaderboard(d, cfg, problems) if "leaderboard" in cfg else None
     if board is None:
@@ -273,10 +309,18 @@ def load_task(task_dir: str | Path, *, kb_root: Path | None = None,
             problems.append("[reference]: a leaderboard task's reference is the board's "
                             "(sealed into its card at `forge new`); leave the table out")
     reference = _read_reference(d, cfg, problems)
+    if platform != "nvidia" and (reference is None or reference.blackbox or reference.source is None):
+        problems.append("hardware API v1 requires a source reference")
     target = _read_target(cfg, problems)
-    teacher = _read_agent(cfg.get("agent", {}), "teacher", problems)
-    student = _read_agent(cfg.get("agent", {}), "student", problems)
-    budget = _read_budget(cfg, problems)
+    if offline and plan:
+        defaults = plan["task_defaults"]
+        teacher = AgentSpec(**defaults["teacher"])
+        student = AgentSpec(**defaults["student"])
+        budget = Budget(**defaults["budget"])
+    else:
+        teacher = _read_agent(cfg.get("agent", {}), "teacher", problems)
+        student = _read_agent(cfg.get("agent", {}), "student", problems)
+        budget = _read_budget(cfg, problems)
 
     if problems:
         raise TaskError(d, problems)
@@ -290,7 +334,18 @@ def load_task(task_dir: str | Path, *, kb_root: Path | None = None,
         if s.groups_to_add:
             notes.append(f"shape {s.name}: {len(s.inputs)} input group(s) given, the teacher "
                          f"adds {s.groups_to_add}")
+    if platform != "nvidia" and resolve:
+        from forgekernel.hardware.manager import HardwareManager
+        try:
+            if frozen:
+                if plan["target"] != dict(hardware=platform, language=language, arch=arch):
+                    raise ValueError("frozen hardware target differs")
+            else:
+                plan, resources = HardwareManager(platform).resolve(language, arch, timing=target.timing)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise TaskError(d, [f"hardware: {exc}"]) from exc
     return Task(name=name, dir=d, language=language, arch=arch, description=description,
+                hardware=platform, hardware_plan=plan, hardware_resources=resources,
                 shapes=tuple(shapes), reference=reference, target=target, teacher=teacher,
                 student=student, budget=budget, notes=tuple(notes), leaderboard=board)
 

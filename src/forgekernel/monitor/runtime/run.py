@@ -113,7 +113,7 @@ def _merge_hooks(hooks: list[dict]) -> dict:
 
 
 def _run_task(entry: str, task: str, profile: str, out_dir: str, timeout_s: float,
-              kernel: str | None) -> dict:
+              kernel: str | None, *, hardware_worker: bool = False) -> dict:
     env = dict(os.environ)
     env["FK_MON_PROFILE"] = profile
     env["FK_MON_OUT"] = out_dir
@@ -122,6 +122,11 @@ def _run_task(entry: str, task: str, profile: str, out_dir: str, timeout_s: floa
         env["FK_MON_KERNEL"] = kernel
     env["PYTHONPATH"] = HOOK_DIR + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["TASK_TIMEOUT"] = str(max(60, int(timeout_s)))
+    output = None
+    if hardware_worker:
+        # Each isolated worker has its own response, including the reference retry.
+        os.makedirs(out_dir, exist_ok=True)
+        output = env["FK_HW_OUTPUT"] = os.path.join(out_dir, "response.json")
     t0 = time.time()
     timed_out = False
     try:
@@ -135,7 +140,16 @@ def _run_task(entry: str, task: str, profile: str, out_dir: str, timeout_s: floa
         for part in (e.stdout, e.stderr):
             if part:
                 text += part.decode(errors="replace") if isinstance(part, bytes) else part
-    ev = _eval_json(text)
+    if output:
+        ev = None
+        if rc == 0:
+            try:
+                with open(output, encoding="utf-8") as fh:
+                    ev = json.load(fh)["data"]["evaluation"]
+            except (OSError, KeyError, TypeError, ValueError):
+                pass
+    else:
+        ev = _eval_json(text)
     corr = (ev or {}).get("correctness") or {}
     res = {"task": task, "rc": rc, "seconds": round(time.time() - t0, 1),
            "timed_out": timed_out, "card_pass": corr.get("pass") if ev else None,
@@ -164,8 +178,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="wall-clock for every run together (default 85%% of TASK_TIMEOUT, "
                          "else 3600)")
     ap.add_argument("--no-cardref", action="store_true")
+    # Only the plugin runner selects the structured channel. An inherited
+    # environment variable must never redirect a native monitor's output.
+    ap.add_argument("--hardware-worker", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
+    output = os.environ["FK_HW_OUTPUT"] if args.hardware_worker else None
     entry = os.path.join(ROOT, args.entry)
     kernel = os.path.join(ROOT, args.kernel)
     kernel = kernel if os.path.isfile(kernel) else None
@@ -188,12 +206,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[fk-monitor] {prof}: skipped, {left:.0f}s of budget left", flush=True)
                 continue
             rec = {"profile": prof,
-                   **_run_task(entry, "correctness", prof, os.path.join(work, prof), left, kernel)}
+                   **_run_task(entry, "correctness", prof, os.path.join(work, prof), left, kernel,
+                               hardware_worker=args.hardware_worker)}
             slowest = max(slowest, rec["seconds"])
             if (cardref and prof in STRESS + ("seed1", "seed2") and rec["card_pass"] is False
                     and budget - (time.time() - t0) > max(60.0, 1.2 * slowest)):
                 ref = _run_task(entry, "cardref", prof, os.path.join(work, prof + "-ref"),
-                                budget - (time.time() - t0), None)
+                                budget - (time.time() - t0), None, hardware_worker=args.hardware_worker)
                 rec["ref_pass"] = ref["card_pass"]
                 rec["ref_seconds"] = ref["seconds"]
                 rec["ref_perturbed"] = ref["hook"]["perturbed"] + ref["hook"]["reseeded"]
@@ -212,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
         result["seconds"] = round(time.time() - t0, 1)
         print(MARKER, flush=True)
         print(json.dumps({**result, "complete": True}, separators=(",", ":")), flush=True)
+    if output:
+        with open(output, "w", encoding="utf-8") as fh:
+            json.dump({**result, "complete": True}, fh, allow_nan=False)
     return 0
 
 

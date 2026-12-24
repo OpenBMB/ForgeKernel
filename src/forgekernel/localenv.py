@@ -7,7 +7,7 @@ for any key both set, so a one-off ``FK_DELIVERY=ssh forge run ...`` needs no ed
 Keys the harness reads:
 
     FK_DELIVERY      local | ssh                    (default: local)
-    FK_GPU           CUDA device index to run on    (default: 0)
+    FK_GPU           physical device index to run on    (default: 0)
     REMOTE_HOST      ssh: host alias; must log in non-interactively
     REMOTE_WORKDIR   ssh: absolute directory on the host, dedicated to forgekernel
     REMOTE_ENV_FILE  ssh, optional: sourced on the host before every command
@@ -50,6 +50,8 @@ class Machine:
     remote_workdir: str = ""
     remote_env_file: str = ""
     env: dict = field(default_factory=dict)   # every KEY=VALUE the file sets (merged)
+
+    device_overrides: dict = field(default_factory=dict)
 
     def describe(self) -> str:
         if self.delivery == DELIVERY_SSH:
@@ -106,7 +108,7 @@ def load_machine(root: str | Path | None = None, environ=None) -> Machine:
         problems.append(f"FK_DELIVERY must be one of {list(DELIVERIES)}, got {delivery!r}")
     gpu = (merged.get("FK_GPU") or "0").strip()
     if not gpu.isdigit():
-        problems.append(f"FK_GPU must be a CUDA device index, got {gpu!r}")
+        problems.append(f"FK_GPU must be a physical device index, got {gpu!r}")
     host = (merged.get("REMOTE_HOST") or "").strip()
     workdir = (merged.get("REMOTE_WORKDIR") or "").strip()
     env_file = (merged.get("REMOTE_ENV_FILE") or "").strip()
@@ -121,4 +123,5 @@ def load_machine(root: str | Path | None = None, environ=None) -> Machine:
     if problems:
         raise MachineError(problems)
     return Machine(delivery=delivery, gpu=gpu, remote_host=host, remote_workdir=workdir,
-                   remote_env_file=env_file, env=merged)
+                   remote_env_file=env_file, env=merged,
+                   device_overrides={k: environ[k] for k in ("FK_DEVICE", "FK_GPU") if k in environ})
