@@ -2520,7 +2520,11 @@ def _main(argv: list[str] | None = None) -> int:
     if external:
         from forgekernel.hardware.manager import ENVIRONMENT, resources_for
         from forgekernel.hardware.shared import read
-        resources = resources_for(folder, plan)
+        try:
+            resources = resources_for(folder, plan)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"[loop] invalid hardware resources: {exc}\n")
+            return EXIT_LANGUAGE_MISMATCH
         opts = cfg["loop"]
         target = dict(hardware=platform, language=language, arch=_resolve_kb_arch(args.kb_arch, cfg))
         jobs = args.confirm_jobs if args.confirm_jobs is not None else opts.get("confirm_jobs", 3)

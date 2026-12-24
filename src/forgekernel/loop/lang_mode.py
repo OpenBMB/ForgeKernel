@@ -123,10 +123,9 @@ def owns_provenance(rel_path: str, language: Language | None) -> bool:
 
 
 def prompt_path(meta_dir: Path, name: str, language: Language | None) -> Path:
-    """``meta/cuda/<name>`` for the CUDA mode when that overlay exists, else
-    ``meta/<name>``. A prompt with no overlay is language-neutral and shared."""
+    """External tasks use their provider snapshot. CUDA overlays the built-in prompts."""
     if platform_of(language):
-        return Path(meta_dir) / "common" / name
+        return language.root / "resources/prompts" / name
     overlay = PROMPT_OVERLAY_DIR[mode_of(language)]
     if overlay:
         p = Path(meta_dir) / overlay / name

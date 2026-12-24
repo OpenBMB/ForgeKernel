@@ -265,7 +265,7 @@ def load_task(task_dir: str | Path, *, kb_root: Path | None = None,
             plan = hardware_plan(frozen, declared=declared)
             if plan:
                 from forgekernel.hardware.manager import resources_for
-                resources = resources_for(frozen, plan)
+                resources = resources_for(frozen, plan, offline=offline)
                 if not plan.get("objective") or "task_defaults" not in plan:
                     raise ValueError("missing frozen task settings, create a new run")
         except (ValueError, KeyError, TypeError, OSError) as exc:

@@ -473,6 +473,21 @@ def test_version_and_paths(plugin, tmp_path):
         manager.resolve("native", "v1")
 
 
+@pytest.mark.parametrize(
+    "old, new, error",
+    [
+        ("prompts/recipe.md", "kb/recipe.md", "missing or empty.*prompts/recipe.md"),
+        ("Fixture diagnosis for {TARGET_MS}.", "  ", "missing or empty.*diagnose_prompt.md"),
+        ("prompts/student.md", "prompts/stray.md", "unsupported prompt resource"),
+        ("{KERNEL_FILE}", "{ORACLE}", "student_prompt.md cannot reference"),
+    ],
+)
+def test_provider_template_validation(plugin, old, new, error):
+    plugin.write_text(plugin.read_text().replace(old, new))
+    with pytest.raises(ValueError, match=error):
+        HardwareManager("example").resolve("python", "v1")
+
+
 def test_clock_context_is_scoped():
     from test_template_timing import FakeGpu, _fake_torch, load_timing
 

@@ -4,6 +4,18 @@ from __future__ import annotations
 
 from typing import Any, Callable, Literal, Protocol, TypedDict
 
+# Required UTF-8 resources returned by Provider.resources for each target.
+AGENT_TEMPLATES = (
+    "prompts/student_prompt.md",
+    "prompts/distill_prompt.md",
+    "prompts/diagnose_prompt.md",
+    "prompts/m0_audit_prompt.md",
+    "prompts/patch_prompt.md",
+    "prompts/kb_recipe_prompt.md",
+    "prompts/kb_harvest_prompt.md",
+    "prompts/recipe.md",
+)
+
 
 class HardwareTarget(TypedDict):
     hardware: str

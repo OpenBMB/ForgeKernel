@@ -46,6 +46,48 @@ def test_frozen_objective_and_offline_export(tmp_path, plugin, monkeypatch):
     assert launch.cmd_export([str(run.dir)]) == 2  # no confirmation yet
 
 
+def test_plugin_template_snapshot(tmp_path, plugin):
+    from forgekernel.hardware.api import AGENT_TEMPLATES
+
+    run = runs.new_run(task.load_task(task_dir(tmp_path)), root=tmp_path / "runs")
+    plugin.unlink()
+    frozen = task.load_task(run.task_dir, name=run.task_name, frozen=run.dir)
+    target = lang_mode.ExecutionTarget.from_plan(frozen.hardware_plan, run.dir)
+    template = Path(lang_mode.kb_root_name(target)) / "TEMPLATE.md"
+    assert template.read_text() == "# Fixture technique\n"
+    for path in AGENT_TEMPLATES:
+        if path == "prompts/recipe.md":
+            continue
+        selected = lang_mode.prompt_path(ROOT / "meta", Path(path).name, target)
+        assert selected == target.root / "resources" / path
+        assert selected.read_text() == frozen.hardware_resources[path]
+
+    # A modified snapshot must stop resume before the first agent call.
+    student = target.root / "resources/prompts/student_prompt.md"
+    student.chmod(0o644)
+    student.write_text("edited")
+    with pytest.raises(task.TaskError, match="hardware resources changed"):
+        task.load_task(run.task_dir, name=run.task_name, frozen=run.dir)
+
+
+def test_legacy_prompt_snapshot_only_supports_offline_export(tmp_path, plugin):
+    from forgekernel.hardware.manager import PLAN, resource_hash
+
+    run = runs.new_run(task.load_task(task_dir(tmp_path)), root=tmp_path / "runs")
+    root = run.dir / "hardware/resources"
+    for path in (root / "prompts").glob("*.md"):
+        path.unlink()
+    resources = {str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file()}
+    plan = read(run.dir / PLAN)
+    plan["resources_sha256"] = resource_hash(resources)
+    write(run.dir / PLAN, plan)
+    run.update(hardware_plan_sha256=digest(plan))
+    with pytest.raises(task.TaskError, match="missing or empty plugin templates"):
+        task.load_task(run.task_dir, name=run.task_name, frozen=run.dir)
+    offline = task.load_task(run.task_dir, name=run.task_name, frozen=run.dir, offline=True)
+    assert offline.hardware_resources == resources
+
+
 def test_factory_identity_includes_module_and_role(tmp_path, monkeypatch):
     package = tmp_path / "example_factories"
     package.mkdir()
@@ -393,7 +435,8 @@ def test_external_loop_and_confirmation(tmp_path, plugin, monkeypatch):
     monitors = iter(["ok", "alarm", "timeout", "ok"])
 
     def agent(prompt):
-        assert "target note" in prompt and "Implement one milestone decision" in prompt
+        assert prompt.count("Fixture student edits kernel.py in python.") == 1
+        assert prompt.count("target note") == 1 and "{KERNEL_FILE}" not in prompt
         assert "CuTe" not in prompt and "NCU" not in prompt
         (run.ws / "kernel.py").write_text(f"def run(x): return {next(attempts)}\n")
         return "decision_id: D1.1\nchange: implement double\nfiles_touched: kernel.py"
@@ -496,7 +539,11 @@ def test_external_loop_and_confirmation(tmp_path, plugin, monkeypatch):
         ref_in_job=True,
         gate_window="device",
         hardware_profiles=("counters",),
-        hardware_prompts={"student.md": "target note"},
+        hardware_prompts={
+            k.removeprefix("prompts/"): v
+            for k, v in frozen.hardware_resources.items()
+            if k.startswith("prompts/")
+        },
     )
     ctx.status_path.touch()
     assert driver.run_inner_iteration(ctx, 1, metric_before=None).verdict == "REVERT"

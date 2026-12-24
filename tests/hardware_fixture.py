@@ -44,7 +44,19 @@ class Provider:
         return "Use the test tensor interface."
 
     def resources(self, target):
-        return {"kb/index.md": b"# Test\n", "stub.txt": b"def run({{INPUT_NAMES}}): pass\n"}
+        return {
+            "kb/index.md": b"# Test\n",
+            "stub.txt": b"def run({{INPUT_NAMES}}): pass\n",
+            "prompts/student_prompt.md": b"Fixture student edits {KERNEL_FILE} in {LANGUAGE}.",
+            "prompts/distill_prompt.md": b"Fixture plan for {ORACLE} at {MILESTONE_PATH}.",
+            "prompts/diagnose_prompt.md": b"Fixture diagnosis for {TARGET_MS}.",
+            "prompts/m0_audit_prompt.md": b"Fixture audit of {MILESTONE_PATH}.",
+            "prompts/patch_prompt.md": b"Fixture patch for {DIAGNOSIS_PATH}.",
+            "prompts/kb_recipe_prompt.md": b"Fixture probe in {KB_READ_DIR}.",
+            "prompts/kb_harvest_prompt.md": b"Fixture harvest in {KB_READ_DIR}.",
+            "prompts/recipe.md": b"# Fixture technique\n",
+            "prompts/student.md": b"target note",
+        }
 
     def inventory(self):
         return [dict(id="board-001", resource_id="physical-a", available=True, busy_pids=[])]

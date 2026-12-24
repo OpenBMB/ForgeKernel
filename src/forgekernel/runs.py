@@ -189,7 +189,7 @@ def _create_run(task, root, machine, now, plan=None, resources=None):
             path.chmod(0o444)
         knowledge = d / "hardware/knowledge"
         shutil.copytree(d / "hardware/resources/kb", knowledge / "hw_kb" / task.arch)
-        shutil.copyfile(repo_root() / "meta/common/recipe.md", knowledge / "hw_kb/TEMPLATE.md")
+        shutil.copyfile(d / "hardware/resources/prompts/recipe.md", knowledge / "hw_kb/TEMPLATE.md")
         for p in (knowledge / "hw_kb").rglob("*.md"):
             p.chmod(0o644)
     _write_json(d / RUN_FILE, rec)

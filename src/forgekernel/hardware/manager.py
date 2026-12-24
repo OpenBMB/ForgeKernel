@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from . import registry
-from .api import DeviceUnavailableError, RuntimeInitError, from_diagnostic
+from .api import AGENT_TEMPLATES, DeviceUnavailableError, RuntimeInitError, from_diagnostic
 from .shared import (
     digest,
     fields,
@@ -132,7 +132,16 @@ def load_plan(folder, *, record=None):
     return plan
 
 
-def resources_for(folder, plan):
+def check_templates(resources):
+    missing = [path for path in AGENT_TEMPLATES if not resources.get(path, "").strip()]
+    require(not missing, "missing or empty plugin templates: " + ", ".join(missing))
+    require(
+        "{ORACLE}" not in resources["prompts/student_prompt.md"],
+        "prompts/student_prompt.md cannot reference {ORACLE}",
+    )
+
+
+def resources_for(folder, plan, *, offline=False):
     root = folder / "hardware/resources"
     resources = {
         p.relative_to(root).as_posix(): p.read_bytes().decode()
@@ -140,6 +149,9 @@ def resources_for(folder, plan):
         if p.is_file()
     }
     require(resource_hash(resources) == plan["resources_sha256"], "hardware resources changed")
+    # Export verifies the original snapshot without rendering any agent prompts.
+    if not offline:
+        check_templates(resources)
     return resources
 
 
@@ -214,29 +226,18 @@ class HardwareManager:
                 and ".." not in path,
                 "invalid resource path",
             )
+            if path.startswith("prompts/"):
+                require(
+                    path in AGENT_TEMPLATES
+                    or path in {"prompts/judge.md", "prompts/student.md", "prompts/teacher.md"},
+                    f"unsupported prompt resource: {path}",
+                )
         require(resources.get("kb/index.md", "").strip(), "missing kb/index.md")
         require(
             cap["build"] != "native" or resources.get("stub.txt", "").strip(),
             "missing native stub.txt",
         )
-        for path in resources:
-            if path.startswith("prompts/"):
-                require(
-                    path.split("/")[1]
-                    in {
-                        "judge.md",
-                        "teacher.md",
-                        "student.md",
-                        "student_prompt.md",
-                        "distill_prompt.md",
-                        "diagnose_prompt.md",
-                        "m0_audit_prompt.md",
-                        "patch_prompt.md",
-                        "kb_recipe_prompt.md",
-                        "kb_harvest_prompt.md",
-                    },
-                    "unsupported prompt context",
-                )
+        check_templates(resources)
         stub = resources.get("stub.txt", "")
         for token in re.findall(r"{{(.*?)}}", stub, flags=re.DOTALL):
             require(

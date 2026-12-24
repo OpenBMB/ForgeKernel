@@ -6,9 +6,24 @@ Plugins are opt-in. Tasks that omit `hardware` or set it to `"nvidia"` keep the 
 
 Keep the adapter and SDK in a separate package. See the [Python protocol](../src/forgekernel/hardware/api.py), [example descriptor](../src/forgekernel/hardware/schemas/v1/valid.json) and [CPU test fixture](../tests/hardware_fixture.py).
 
-- The **provider** declares supported architecture and language pairs, lists devices and sets the job environment. Supply target instructions and UTF-8 resources including `kb/index.md` and, for native builds, `stub.txt`. To extend a [prompt](../meta/common/), supply a matching file such as `prompts/diagnose_prompt.md`.
+- The **provider** declares supported architecture and language pairs, lists devices and sets the job environment. Supply target instructions and UTF-8 resources including `kb/index.md` and, for native builds, `stub.txt`.
 - The **worker** reports dependencies, opens the assigned device and verifies its identity. Provide a PyTorch device, an event clock in milliseconds and idempotent cleanup. Verify that events cover all queues used by the reference and candidate. Profiling is optional.
 - For native builds, compile in the assigned build directory and load a callable `run(*inputs)`. The artifact's toolchain name and version must match `binding_info()`.
+
+## Supply the agent templates
+
+In `Provider.resources(target)`, map each path in [`AGENT_TEMPLATES`](../src/forgekernel/hardware/api.py) to nonempty UTF-8 bytes. The plugin can generate the templates or load them from its own package. ForgeKernel snapshots them at run creation and checks their hashes on resume.
+
+| Files under `prompts/` | Contract |
+| --- | --- |
+| `student_prompt.md` | Use `{KERNEL_FILE}` and `{LANGUAGE}`. Request `decision_id`, `change`, `files_touched`, or a `PROBE_REQUEST` or `EXHAUSTED` marker. Keep `{ORACLE}` private to the teacher. |
+| `distill_prompt.md` | Write the [milestone](milestones-template.md) to `{MILESTONE_PATH}`. |
+| `diagnose_prompt.md`, `m0_audit_prompt.md` | Report `cause_class`, `evidence`, `deficient_locus` and `patch_direction`. |
+| `patch_prompt.md` | Revise the milestone and report `patch_class` and `changed_entries`. |
+| `kb_recipe_prompt.md`, `kb_harvest_prompt.md` | Verify techniques under `{KB_READ_DIR}`. Report `RECIPE_CERTIFIED` for a passing probe and `RECIPE_RECORDED` for each harvested entry. |
+| `recipe.md` | Seed the run's `{KB_DIR}/TEMPLATE.md` for new knowledge base entries. |
+
+The [driver](../src/forgekernel/loop/driver.py) supplies placeholders and parses responses. Optional `prompts/student.md`, `prompts/teacher.md` and `prompts/judge.md` add role notes. Use a new run for template changes.
 
 ## Register the factories
 

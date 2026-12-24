@@ -672,9 +672,7 @@ def kb_read_dir(ctx: LoopContext) -> Path:
 
 
 def _meta_prompt(ctx: LoopContext, name: str) -> Path:
-    """The prompt file ``name`` for this run's language mode (loop/lang_mode.py): the
-    CUDA mode reads ``meta/cuda/<name>`` where that overlay exists; every other run,
-    and every language-neutral prompt, reads ``meta/<name>`` exactly as before."""
+    """Select the run's external prompt snapshot or the built-in language prompts."""
     return lang_mode.prompt_path(ctx.meta_dir, name, ctx.language)
 
 
@@ -941,14 +939,16 @@ def _best_keep_record(records, gate_window: str):
 
 
 def render_prompt(template_path: Path, bindings: dict[str, str], extra: str = "") -> str:
-    text = template_path.read_text(encoding="utf-8")
+    # Use the verified snapshot in memory throughout the external agent session.
+    text = bindings.get(f"{{context/{template_path.name}}}")
+    if text is None:
+        text = template_path.read_text(encoding="utf-8")
     for token, value in bindings.items():
         if not token.startswith("{context/"):
             text = text.replace(token, value)
     role = "student" if template_path.name == "student_prompt.md" else "teacher"
-    notes = [bindings.get(f"{{context/{name}}}", "") for name in (role + ".md", template_path.name)]
-    if any(notes):
-        text += "\nSupplementary target examples (core rules still apply)\n" + "\n".join(notes)
+    if note := bindings.get(f"{{context/{role}.md}}"):
+        text += "\nSupplementary target examples (core rules still apply)\n" + note
     return text + extra
 
 
