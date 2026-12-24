@@ -97,3 +97,25 @@ def kb_blockers(root: Path, kb_dir: Path) -> list[Change]:
     except ValueError:  # kb_dir outside the repo (custom layout): nothing to guard
         return []
     return git_status(root, [str(rel)]) or []
+
+
+def plugin_changes(hardware: Path, arch: str) -> tuple[Path, list[Change]]:
+    """Compare the writable KB against its frozen input, independently of Git."""
+    base = hardware / "resources/kb"
+    work = hardware / "knowledge"
+    originals = {Path("hw_kb") / arch / p.relative_to(base): p
+                 for p in base.rglob("*") if p.is_file()}
+    files = {p.relative_to(work): p for p in work.rglob("*") if p.is_file()}
+    files.pop(Path("hw_kb/TEMPLATE.md"), None)
+    changes = []
+    for path in sorted(files.keys() | originals.keys()):
+        if path not in originals:
+            status = "??"
+        elif path not in files:
+            status = " D"
+        elif files[path].read_bytes() != originals[path].read_bytes():
+            status = " M"
+        else:
+            continue
+        changes.append(Change(status, str(path)))
+    return work, changes

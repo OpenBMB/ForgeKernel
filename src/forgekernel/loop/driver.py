@@ -173,6 +173,10 @@ class NoRunError(BackendError):
     forfeited the reference pricing for good."""
 
 
+class RetryableMeasurementError(NoRunError):
+    """A transient measurement failure left no usable score for the candidate."""
+
+
 @dataclass
 class ProbeBattle:
     """One student probe path's GPU-round bill, kept honest per *fight*.
@@ -217,7 +221,7 @@ class LoopContext:
     deadline_epoch: float
     backend: DriverBackend
     now: Callable[[], float]
-    language: str = "cutedsl"  # kernel implementation language (governs the student prompt)
+    language: lang_mode.Language = "cutedsl"  # kernel implementation language (governs the student prompt)
     # Which hw_kb/<language>/<arch>/ tree this run reads AND writes -- see kb_read_dir. One
     # tree per architecture, no shared root (hw_kb/<language>/README.md): a recipe earned on
     # Hopper is not evidence about Blackwell, so a run sees its own tree only.
@@ -324,6 +328,9 @@ class LoopContext:
     # 1 = the reachability check alone gates the stop (see _infeasible_refusal).
     # loop.toml [loop] infeasible_min_diagnoses / --min-meta-before-infeasible.
     infeasible_min_diagnoses: int = 1
+    ncu_available: bool = field(default=True, kw_only=True)
+    hardware_profiles: tuple[str, ...] = field(default=(), kw_only=True)
+    hardware_prompts: dict[str, str] = field(default_factory=dict, kw_only=True)
     ncu_retries: int = 2  # retry NCU when a passing kernel yields an empty profiler
     # LEVER PRICING ROUND (plateau diagnosis AND the M0 audit). Before the
     # teacher names a cause_class it designs N composable levers on the best tree
@@ -521,6 +528,8 @@ class LoopContext:
     # is node- and period-matched, so with this on the single-ref contract keeps
     # it and the loop judges parity by it (loop.toml [loop] ref_in_job).
     ref_in_job: bool = False
+    # An explicit plugin latency objective still requires complete paired jobs.
+    paired_absolute_target: bool = field(default=False, kw_only=True)
     # --equivalence-ratio: a same-job ratio (ref / student) at or above it is parity.
     equivalence_ratio: float = 1.0
     # shas whose same-job parity was re-measured and NOT confirmed: never re-bought
@@ -636,7 +645,7 @@ def _verdict_probe_brief(ctx: LoopContext, name: str) -> str:
     render_prompt because the section arrives as another binding's value, after
     the token pass may already have moved on.
     """
-    if ctx.max_verdict_probe_rounds <= 0:
+    if ctx.max_verdict_probe_rounds <= 0 or lang_mode.platform_of(ctx.language):
         return ""
     text = _meta_prompt(ctx, name).read_text(encoding="utf-8")
     return text.replace("{MAX_VERDICT_PROBE_ROUNDS}", str(ctx.max_verdict_probe_rounds))
@@ -671,12 +680,14 @@ def _meta_prompt(ctx: LoopContext, name: str) -> Path:
 
 def _is_cuda(ctx: LoopContext) -> bool:
     """A CUDA-mode run: its student edits a .cu the card builds with nvcc."""
+    if lang_mode.platform_of(ctx.language):
+        return False
     return lang_mode.is_cuda(ctx.language) or lang_mode.is_cuda_kernel_file(ctx.kernel_file)
 
 
 def _bindings(ctx: LoopContext) -> dict[str, str]:
     repo_root = ctx.meta_dir.parent
-    return {
+    bindings = {
         "{MILESTONE_PATH}": str(ctx.milestone),
         "{MILESTONE}": str(ctx.milestone),
         "{KB_DIR}": str(ctx.kb_dir),
@@ -688,7 +699,7 @@ def _bindings(ctx: LoopContext) -> dict[str, str]:
         "{TRAJECTORY_PATH}": str(ctx.status_path),
         "{WORKSPACE}": str(ctx.workspace),
         "{KERNEL_FILE}": ctx.kernel_file,
-        "{LANGUAGE}": ctx.language,
+        "{LANGUAGE}": str(ctx.language),
         "{META_MILESTONE_PATH}": str(repo_root / "meta_milestone.md"),
         "{MILESTONES_TEMPLATE_PATH}": str(repo_root / "docs" / "milestones-template.md"),
         # Absolute on purpose: the teacher runs with cwd = the student workspace,
@@ -719,6 +730,10 @@ def _bindings(ctx: LoopContext) -> dict[str, str]:
         "{EQUIVALENCE_RATIO}": f"{ctx.equivalence_ratio:g}",
         "{TARGET_MS}": (f"{ctx.target_ms:.4f}" if ctx.target_ms else "(pending measurement)"),
     }
+    if lang_mode.platform_of(ctx.language):
+        for name, text in ctx.hardware_prompts.items():
+            bindings[f"{{context/{name}}}"] = text
+    return bindings
 
 
 def _ref_for_window(ctx: LoopContext):
@@ -928,7 +943,12 @@ def _best_keep_record(records, gate_window: str):
 def render_prompt(template_path: Path, bindings: dict[str, str], extra: str = "") -> str:
     text = template_path.read_text(encoding="utf-8")
     for token, value in bindings.items():
-        text = text.replace(token, value)
+        if not token.startswith("{context/"):
+            text = text.replace(token, value)
+    role = "student" if template_path.name == "student_prompt.md" else "teacher"
+    notes = [bindings.get(f"{{context/{name}}}", "") for name in (role + ".md", template_path.name)]
+    if any(notes):
+        text += "\nSupplementary target examples (core rules still apply)\n" + "\n".join(notes)
     return text + extra
 
 
@@ -1216,6 +1236,8 @@ def _active_cluster(ctx: LoopContext) -> str:
 
 
 def _rec_cluster(rec, ctx: LoopContext) -> str:
+    if lang_mode.platform_of(getattr(ctx, "language", None)):
+        return getattr(rec, "cluster", "")
     return getattr(rec, "cluster", "") or ctx.home_cluster
 
 
@@ -1231,6 +1253,8 @@ def _best_good_ref_here(records, ctx: LoopContext) -> str | None:
     """Rollback checkpoint: the best KEEP on the active cluster, else the best
     anywhere — a checkpoint from another cluster is still a verified kernel,
     just not a comparable reading."""
+    if lang_mode.platform_of(getattr(ctx, "language", None)):
+        return _best_good_ref(_on_cluster(records, ctx), ctx.gate_window)
     return (_best_good_ref(_on_cluster(records, ctx), ctx.gate_window)
             or _best_good_ref(records, ctx.gate_window))
 
@@ -1645,6 +1669,8 @@ def _run_ablation_probe(ctx: LoopContext, be, path: str, probe_branch: str):
     design turn on the best tree, a probe answers a cause question on the
     current one. The spec is normalised in place (kernel_file, rounds,
     roles off) and committed with the toolkit, like a script probe."""
+    if lang_mode.platform_of(ctx.language):
+        return [], "ablation toolkit unavailable on this target", ""
     spec_path = Path(ctx.workspace) / path
     try:
         raw = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -1751,6 +1777,8 @@ def _ncu_profiler(ctx: LoopContext, branch: str, *, correctness: bool) -> dict:
     yields no NCU legitimately, so it is not retried. Neither is a launch target that
     cannot start on the image (loop/job_env.py): the retry would replay the same
     import error, and the empty digest is the job's blindness, not the kernel's."""
+    if not getattr(ctx, "ncu_available", True):
+        return {}
     mode = _ncu_mode(ctx)
     out = ctx.backend.submit_gpu(branch, mode)
     prof = profiler_from_ncu(_without_census_lines(out))
@@ -2364,7 +2392,12 @@ def run_inner_iteration(
     branch = f"{ctx.branch_prefix}-i{iter_no}"
     be.push_branch(branch)
     _log(f"iter {iter_no}: decision {record.decision_id} committed; evaluating on GPU…")
-    ev = parse_eval(be.submit_gpu(branch, "all"))
+    try:
+        log = be.submit_gpu(branch, "all")
+    except RetryableMeasurementError as exc:
+        _log(f"iter {iter_no}: no reading ({exc}), repeating this evaluation once")
+        log = be.submit_gpu(branch, "all")
+    ev = parse_eval(log)
     ev = _enforce_single_ref(ctx, ev)
     ev = _enforce_prep_contract(ctx, ev)
     precision = _precision_reading(ctx, ev, iter_no)
@@ -2384,6 +2417,18 @@ def run_inner_iteration(
     # NCU is best-effort on the GPU side: a PASSING kernel with an empty profiler means
     # NCU itself failed (e.g. a lost job), so retry; a correctness-broken kernel yields
     # no NCU legitimately (the bench crashes), so don't waste GPU retrying that.
+    if lang_mode.platform_of(ctx.language):
+        try:
+            (ctx.language.root / "latest-profile.json").unlink(missing_ok=True)
+            if ev.correctness and ctx.hardware_profiles:
+                from forgekernel.hardware.receipts import archive_profile
+                evaluation_job = be.last_job_id
+                be.submit_gpu(branch, "profile")
+                archive_profile(ctx.status_path.parent.parent, evaluation_job,
+                                be.last_job_id, sha, iter_no)
+        except (BackendError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            ctx.hardware_profiles = ()
+            _log(f"optional hardware profile unavailable: {exc}")
     profiler = _ncu_profiler(ctx, branch, correctness=ev.correctness)
     orch_summary = _pop_orch_summary(profiler)
     kernels = _pop_kernels(profiler)
@@ -2679,27 +2724,26 @@ def _persist_paired(ctx: LoopContext, record: dict) -> None:
 _PAIRED_SPREAD_MAX = 0.05
 
 
-def _admit_paired(conf: dict | None) -> "tuple[float | None, str | None]":
-    """(median same-job ratio, None) when the re-measure is admissible, else
-    (None, why). Admission: >= 2 usable ratios, spread within
-    _PAIRED_SPREAD_MAX — one draw is still one draw, and two draws that
-    disagree by more than the noise floor decide nothing either way."""
+def _admit_paired(conf: dict | None, *, absolute=False) -> "tuple[float | None, str | None]":
+    """Require two paired readings and bound the spread of the objective itself."""
     if not conf:
         return None, "no re-measure came back"
-    ratios = [s["ratio"] for s in conf.get("jobs", []) if s.get("ratio") is not None]
-    if len(ratios) < 2:
-        return None, f"{len(ratios)} usable same-job ratio(s), need >= 2"
-    spread = (max(ratios) - min(ratios)) / min(ratios)
+    key = "ms" if absolute else "ratio"
+    values = [s[key] for s in conf.get("jobs", [])
+              if s.get("ratio") is not None and s.get(key) is not None]
+    if len(values) < 2:
+        return None, f"{len(values)} usable same-job {key} reading(s), need >= 2"
+    spread = (max(values) - min(values)) / min(values)
     if spread > _PAIRED_SPREAD_MAX:
-        return None, (f"ratios {sorted(round(r, 4) for r in ratios)} spread {spread:.1%} "
+        return None, (f"{key} {sorted(round(v, 4) for v in values)} spread {spread:.1%} "
                       f"> {_PAIRED_SPREAD_MAX:.0%} (no single period)")
-    return statistics.median(ratios), None
+    return statistics.median(values), None
 
 
 def _paired_parity_stop(ctx: LoopContext, rec, iter_no: int) -> bool:
-    """Same-job parity as a stop: a KEEP whose in-job ratio meets the
-    equivalence ratio is re-measured (2 jobs, same sha) and stops the run when
-    the median same-job ratio still meets it.
+    """Re-measure a KEEP on two jobs of the same sha before stopping.
+    An explicit plugin latency objective compares candidate milliseconds.
+    Otherwise compare the same-job ratio against the equivalence ratio.
 
     Only on ref_in_job runs. The absolute check above it compares one period's
     reading against a target derived from another period's draws — nodes vary by
@@ -2712,23 +2756,35 @@ def _paired_parity_stop(ctx: LoopContext, rec, iter_no: int) -> bool:
     if not ctx.ref_in_job or rec.verdict != "KEEP" or not rec.sha:
         return False
     ratio = _paired_ratio(rec, ctx.gate_window)
-    eq = ctx.equivalence_ratio
-    if ratio is None or ratio < eq or rec.sha in ctx.paired_memo:
+    if ratio is None or rec.sha in ctx.paired_memo:
         return False
-    _log(f"iter {iter_no}: same-job ratio {ratio:.4f} >= {eq} ({ctx.gate_window} "
-         f"window) — parity on paper; re-measuring {rec.sha[:10]} (2 jobs) before stopping")
+    absolute = ctx.paired_absolute_target
+    metric = "ms" if absolute else "ratio"
+    value = gate_ms(rec, ctx.gate_window) if absolute else ratio
+    target = ctx.target_ms if absolute else ctx.equivalence_ratio
+
+    def meets_target(reading):
+        return reading <= target if absolute else reading >= target
+
+    if value is None or not meets_target(value):
+        return False
+    _log(f"iter {iter_no}: same-job {metric} {value:.4f} meets {target} ({ctx.gate_window} "
+         f"window) — re-measuring {rec.sha[:10]} (2 jobs) before stopping")
     try:
         conf = run_best_confirmation(ctx, jobs=2, max_extra=1, ref=rec.sha)
     except Exception as e:  # noqa: BLE001 — a starved queue must not kill the run
         conf = None
         _log(f"iter {iter_no}: paired re-measure failed ({e})")
-    med, why = _admit_paired(conf)
+    med, why = _admit_paired(conf, absolute=absolute)
     record = {"ts": ctx.now(), "iter": iter_no, "sha": rec.sha, "window": ctx.gate_window,
               "cluster": _active_cluster(ctx),
-              "ratio": round(ratio, 4), "equivalence_ratio": eq,
               "jobs": [s.get("job") for s in (conf or {}).get("jobs", [])],
               "samples": list((conf or {}).get("jobs", [])),
-              "median_ratio": med}
+              f"median_{metric}": med}
+    if absolute:
+        record.update(ms=value, target_ms=target)
+    else:
+        record.update(ratio=round(ratio, 4), equivalence_ratio=target)
     if med is None:
         # not admissible: neither a stop nor a verdict — not memoised either,
         # so a later plateau may try again under better conditions
@@ -2737,19 +2793,17 @@ def _paired_parity_stop(ctx: LoopContext, rec, iter_no: int) -> bool:
         _persist_paired(ctx, record)
         _log(f"iter {iter_no}: paired re-measure inadmissible ({why}) — no verdict; continuing")
         return False
-    if med >= eq:
+    if meets_target(med):
         record["verdict"] = "target"
         ctx.paired_stop = record
         _persist_paired(ctx, record)
-        _log(f"iter {iter_no}: same-job median ratio {med:.4f} over "
-             f"{len(record['jobs'])} job(s) >= {eq} — parity confirmed on the same "
-             f"card; stopping as target")
+        _log(f"iter {iter_no}: same-job median {metric} {med:.4f} over "
+             f"{len(record['jobs'])} job(s) meets {target} — stopping as target")
         return True
     record["verdict"] = "unconfirmed"
     ctx.paired_memo[rec.sha] = record
     _persist_paired(ctx, record)
-    _log(f"iter {iter_no}: paired parity NOT confirmed (median ratio {med:.4f} < {eq}) "
-         f"— the single reading was a lucky draw; continuing")
+    _log(f"iter {iter_no}: paired median {metric} {med:.4f} misses {target} — continuing")
     return False
 
 
@@ -7009,6 +7063,8 @@ def _resolve_target(ctx: LoopContext) -> float:
     mismatched annotation on a device-gated run falls back to ctx.target_ms, which the
     CLI derived from the ref's device reading."""
     from forgekernel.milestone import parse_target_ms, parse_target_window
+    if ctx.paired_absolute_target:
+        return ctx.target_ms
     try:
         p = Path(ctx.milestone)
         if p.exists():
@@ -7069,13 +7125,15 @@ def _write_infeasible_notice(ctx: LoopContext, *, meta_step: int, diagnosis: str
         target = _resolve_target(ctx)
     except Exception:  # noqa: BLE001 — a notice must not fail on a malformed §0
         target = None
+    stop_line = ("paired candidate latency" if ctx.paired_absolute_target
+                 else f"reference/student ≥ {eq:g}")
     lines = [
         "# Loop stopped: the teacher declared INFEASIBLE (the end of this run)",
         "",
         f"- Time: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ctx.now()))}",
         f"- meta step: {meta_step}",
         f"- best: {best if best is not None else '?'} ms; target: {target or '?'} ms"
-        f" (stop line = reference/student ≥ {eq:g})",
+        f" (stop line = {stop_line})",
     ]
     memo = ctx.paired_residual_memo
     if memo and best is not None and memo[0] == best:
@@ -7396,6 +7454,9 @@ def _phantom_gap_reanchor(ctx: LoopContext, best: float | None) -> dict | None:
     plateau. Every measured check is persisted to reanchor.jsonl. Any
     measurement failure degrades to the old behavior, loudly.
     """
+    # A fixed latency objective cannot drift with the reference or be met by parity.
+    if ctx.paired_absolute_target:
+        return None
     band = ctx.reanchor_band
     if best is None or band <= 0 or ctx.reanchor_ref is None:
         return None
@@ -11829,11 +11890,32 @@ def run_best_confirmation(ctx: LoopContext, jobs: int = 3, max_extra: int = 2,
     # ``seed_samples``: readings of THIS sha already bought (the same-job parity
     # stop's re-measure) count toward ``jobs`` instead of being bought again.
     samples: list[dict] = [dict(s) for s in (seed_samples or []) if s.get("ms")]
+    external = lang_mode.platform_of(getattr(ctx, "language", None))
+    if external:
+        from forgekernel.hardware.receipts import confirmation_sample
+        import subprocess
+        kernel = subprocess.check_output(
+            ["git", "-C", str(ctx.workspace), "show", f"{ref}:{ctx.kernel_file}"])
+        kernel_hash = hashlib.sha256(kernel).hexdigest()
+        samples = []
+
+        def verified_sample(job):
+            if any(str(s["job"]) == str(job) for s in samples):
+                return None
+            try:
+                return confirmation_sample(ctx.status_path.parent.parent, job, ctx.gate_window, kernel_hash)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                _log(f"confirm: job {job} rejected ({exc})")
+                return None
+
+        for seed in seed_samples or []:
+            if len(samples) < jobs and (sample := verified_sample(seed.get("job"))):
+                samples.append(sample)
     if samples:
         _log(f"confirm: {len(samples)} same-period sample(s) of {ref[:10]} already "
              f"in hand — buying {max(0, jobs - len(samples))} more")
     consecutive_errors = 0
-    attempts = 0
+    attempts = len(samples) if external else 0
     while len(samples) < jobs and attempts < jobs + max_extra:
         attempts += 1
         try:
@@ -11841,12 +11923,18 @@ def run_best_confirmation(ctx: LoopContext, jobs: int = 3, max_extra: int = 2,
         except BackendError as e:
             consecutive_errors += 1
             _log(f"confirm: job failed ({e})")
+            if external and not isinstance(e, RetryableMeasurementError):
+                break
             if consecutive_errors >= 2:  # infra is down, not unlucky — stop burning jobs
                 break
             continue
         consecutive_errors = 0
-        ev = _enforce_single_ref(ctx, parse_eval(log))
         job = getattr(be, "last_job_id", "") or "?"
+        if external:
+            if sample := verified_sample(job):
+                samples.append(sample)
+            continue
+        ev = _enforce_single_ref(ctx, parse_eval(log))
         if ctx.gate_window == "device":
             ms, ref_ms, ratio = ev.device_median_ms, ev.ref_device_ms, ev.vs_ref_device
         else:
@@ -11876,6 +11964,9 @@ def run_best_confirmation(ctx: LoopContext, jobs: int = 3, max_extra: int = 2,
         samples.append(sample)
         _log(f"confirm: job {job} {ctx.gate_window}={ms}"
              + (f" ref={ref_ms} ratio={ratio:.4f}" if ratio is not None else ""))
+    if external and len(samples) < jobs:
+        _log(f"unconfirmed: {len(samples)}/{jobs} distinct paired jobs")
+        return None
     if not samples:
         _log("confirm: no usable sample — the claim stays single-job; check the jobs above")
         return None
@@ -11885,6 +11976,8 @@ def run_best_confirmation(ctx: LoopContext, jobs: int = 3, max_extra: int = 2,
     out = {"sha": ref, "window": ctx.gate_window, "requested": jobs,
            "jobs": samples, "median_ms": med_ms, "keep_ms": keep_ms,
            "node_band_pct": CONFIRM_NODE_BAND_PCT}
+    if external:
+        out["kernel_sha256"] = kernel_hash
     med_off = _pct_off(med_ms, keep_ms)
     out["keep_disputed"] = bool(med_off is not None and abs(med_off) > CONFIRM_NODE_BAND_PCT)
     if out["keep_disputed"]:

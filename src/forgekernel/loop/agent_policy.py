@@ -60,6 +60,7 @@ import os
 import re
 import shlex
 import sys
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -147,7 +148,7 @@ class AgentPolicy:
     secret_files: tuple[Path, ...] = ()
     # The run's loop language: a CUDA-mode run's notice names CUDA / CUTLASS headers
     # where a CuTe DSL run's names the DSL package source (lang_mode).
-    language: str = "cutedsl"
+    language: lang_mode.Language = "cutedsl"
     source_teacher_denies: bool = False
     # The student's deny list with the network on: the ref_from_goal session
     # (loop/goal_ref.py), which writes a reference from scratch and may look things up.
@@ -158,6 +159,7 @@ class AgentPolicy:
     # — the records its deliverable check and its acceptance trust.
     deny_write: tuple[Path, ...] = ()
     hook_python: str = field(default_factory=lambda: sys.executable)
+    hardware_instructions: str = ""
 
     def _teacher_denied(self) -> bool:
         return self.oracle_mode == ORACLE_BLACKBOX or self.source_teacher_denies
@@ -173,6 +175,9 @@ class AgentPolicy:
             # A source run's teacher distils FROM the reference source: denying it
             # would remove the run's input, not enforce anything.
             paths = []
+        if lang_mode.platform_of(self.language):
+            paths += [self.repo_root / "global_config/hardware.local.toml",
+                      self.language.root / "jobs"]
         seen, out = set(), []
         for p in paths:
             if p not in seen:
@@ -207,6 +212,8 @@ class AgentPolicy:
         extra = list(self.extra_allow_write)
         if role == ROLE_STUDENT:
             return extra
+        if lang_mode.platform_of(self.language):
+            return [self.language.root / "knowledge", self.language.root.parent / "operators"]
         return list(dict.fromkeys([self.repo_root, *extra]))
 
     # -- rendering ---------------------------------------------------------------------
@@ -304,13 +311,38 @@ class AgentPolicy:
 
     def notice(self, role: str) -> str:
         lines = ["## Runtime environment constraints (enforced by the harness, not advice)"]
+        if self.hardware_instructions or lang_mode.platform_of(self.language):
+            lines.append("- Use PyTorch tensors and event timing. Base decisions on correctness, "
+                         "paired timings and host overhead. Optional profiling is diagnostic.")
+            lines.append(f"Target context for {self.language} (examples only, subject to all "
+                         f"core restrictions):\n{self.hardware_instructions}")
+        if lang_mode.platform_of(self.language):
+            profile = self.language.root / "latest-profile.json"
+            if role != ROLE_STUDENT and profile.is_file():
+                try:
+                    data = json.loads(profile.read_text(encoding="utf-8"))
+                    head = subprocess.check_output(
+                        ["git", "-C", str(self.language.root.parent / "ws"), "rev-parse", "HEAD"],
+                        stderr=subprocess.DEVNULL, text=True).strip()
+                    if head == data["commit"]:
+                        lines.append("Optional profile for this revision (diagnostic only): "
+                                     + json.dumps(data)[:6000])
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    pass
+            if role == ROLE_STUDENT:
+                lines.append(f"- Implement the candidate in {self.language.kernel_file}. "
+                             "Leave the judge, reference, execution scripts and timing code intact.")
+            else:
+                lines.append("- Edit only the files requested for this turn. Store new recipes "
+                             "and provenance only in the run-local knowledge tree.")
         cuda = lang_mode.is_cuda(self.language)
         if self.offline(role):
             lines.append(
                 "- **No network this turn**: WebFetch / WebSearch are removed, and every outbound "
                 "connection from Bash (curl, pip, git clone, python networking) is refused by the "
                 "sandbox. Do not try to go online; look up interface details in the KB, the local "
-                + ("CUDA / CUTLASS headers" if cuda else "DSL package sources")
+                + ("PyTorch API" if lang_mode.platform_of(self.language) else
+                   "CUDA / CUTLASS headers" if cuda else "DSL package sources")
                 + " and your own probes.")
             lines.append(
                 "- **You may write only your own working directory**: the rest of the repo "
@@ -544,6 +576,8 @@ def declaration_warnings(cfg: dict, dsl_source=None, language: str | None = None
     CUDA-mode run is checked for its header trees instead (``cuda_source_dirs``)."""
     lc = cfg.get("loop", {})
     out = []
+    if lang_mode.platform_of(language):
+        return out
     if lang_mode.is_cuda(language):
         for key in (KEY_REF_SOURCE_PATHS, KEY_CUDA_SOURCE_DIRS, KEY_DSL_SOURCE_DIRS):
             for raw in lc.get(key, []) if isinstance(lc.get(key), list) else []:
@@ -588,7 +622,7 @@ def secret_files_for(repo_root: Path, op: str | None, teacher_trees) -> tuple[Pa
 def from_config(cfg: dict, *, oracle_mode: str, repo_root: Path,
                 teacher_trees: list[Path],
                 dsl_source_dirs_default: tuple[Path, ...] | list[Path] = (),
-                op: str | None = None, language: str = "cutedsl") -> AgentPolicy:
+                op: str | None = None, language: lang_mode.Language = "cutedsl") -> AgentPolicy:
     """``dsl_source_dirs_default``: what ``loop.dsl_source.resolve`` derived for an
     empty ``[loop] dsl_source_dirs`` — used only when the key is empty; a declared
     list wins as written. ``op``: the operator card, whose ``submit.local.toml`` is
@@ -609,5 +643,6 @@ def from_config(cfg: dict, *, oracle_mode: str, repo_root: Path,
                          else tuple(dict.fromkeys(_abs(p) for p in dsl_source_dirs_default))),
         secret_files=secret_files_for(repo_root, op, teacher_trees),
         language=language,
+        hardware_instructions=lc.get("hardware_instructions", ""),
         source_teacher_denies=bool(lc.get(KEY_SOURCE_TEACHER_DENIES, False)),
     )

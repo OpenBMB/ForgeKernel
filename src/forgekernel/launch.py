@@ -152,6 +152,11 @@ def describe(task, machine) -> str:
                            for s in task.shapes)
     lines = [f"task {task.name}: {task.language} on {task.arch}, mode {task.mode}",
              "  shapes: " + shapes]
+    if task.hardware != "nvidia":
+        from forgekernel.hardware.manager import select_device
+        cap = task.hardware_plan["capabilities"]
+        lines.append(f"  hardware: {task.hardware}, {cap['build']} ({cap['kernel_file']})"
+                     f", local device {select_device(task.hardware, machine)}")
     if task.reference is not None:
         lines.append(f"  reference: {task.reference.run}"
                      + (f" (source {task.reference.source})" if task.mode == MODE_SOURCE
@@ -164,7 +169,7 @@ def describe(task, machine) -> str:
               f"  budget: {task.budget.hours:g} h, {task.budget.max_meta} teacher round(s)"
               + (f", {task.budget.reference_hours:g} h to write the reference"
                  if task.mode == MODE_GENERATE else ""),
-              f"  GPU: {machine.describe()}"]
+              f"  GPU: {machine.describe()}" if task.hardware == "nvidia" else "  delivery: local"]
     lines += [f"  note: {n}" for n in task.notes]
     return "\n".join(lines)
 
@@ -172,6 +177,11 @@ def describe(task, machine) -> str:
 def _agent_line(spec) -> str:
     extra = [x for x in (spec.effort, None if spec.provider == "native" else spec.provider) if x]
     return spec.model + (f" ({', '.join(extra)})" if extra else "")
+
+
+def _check_delivery(task, machine):
+    if task.hardware != "nvidia" and machine.delivery != "local":
+        raise MachineError(["hardware plugins require FK_DELIVERY=local"])
 
 
 def _check_providers(task, machine) -> None:
@@ -193,14 +203,15 @@ def cmd_new(argv) -> int:
     try:
         task = load_task(args.task)
         machine = load_machine()
+        _check_delivery(task, machine)
         _check_providers(task, machine)
-    except (TaskError, MachineError, ProviderError) as e:
+        print(describe(task, machine), flush=True)
+        if args.dry_run:
+            return 0
+        run = new_run(task, machine=machine)
+    except (TaskError, MachineError, ProviderError, ValueError, OSError) as e:
         sys.stderr.write(f"[forge] {e}\n")
         return 2
-    print(describe(task, machine), flush=True)
-    if args.dry_run:
-        return 0
-    run = new_run(task, machine=machine)
     _say(f"run directory {run.dir}: `forge run {_shown(run.dir)}` runs it")
     return 0
 
@@ -243,13 +254,24 @@ def cmd_status(argv) -> int:
     except RunError as e:
         sys.stderr.write(f"[forge] {e}\n")
         return 2
-    print(status_text(run))
+    try:
+        print(status_text(run))
+    except (ValueError, OSError, KeyError) as exc:
+        sys.stderr.write(f"[forge] {exc}\n")
+        return 2
     return 0
 
 
 def status_text(run) -> str:
     rec = run.record()
     lines = [f"{run.name}: {rec.get('status')} (updated {rec.get('updated')})"]
+    if plan := runs_mod.hardware_plan(run.dir):
+        target = plan["target"]
+        lines.append("  hardware: " + "/".join(target[k] for k in ("hardware", "arch", "language")))
+        if rec.get("confirmation"):
+            lines.append(f"  confirmation: {rec['confirmation']}")
+        if "target_met" in rec:
+            lines.append(f"  target met: {rec['target_met']}")
     for key in ("stage", "loop_rc", "best", "error"):
         if rec.get(key) is not None:
             lines.append(f"  {key}: {rec[key]}")
@@ -353,18 +375,72 @@ def deny_paths(run, task) -> list[str]:
 
 def drive(run, machine, *, resuming: bool = False, harvest_only: bool = False) -> int:
     with _entered(run, machine):
-        task = load_task(run.task_dir, name=run.task_name)
+        try:
+            task = load_task(run.task_dir, name=run.task_name, frozen=run.dir)
+        except (TaskError, ValueError, OSError) as exc:
+            # A configuration error before launch says nothing about a previous result.
+            sys.stderr.write(f"[forge] {exc}\n")
+            return 2
+        if harvest_only:
+            # Harvest reads an existing trajectory. It owns no benchmark verdict.
+            if task.hardware != "nvidia" and not run.record().get("tolerance_frozen"):
+                sys.stderr.write("[forge] no completed calibration to harvest\n")
+                return 2
+            return run_loop(run, task, resuming=True, harvest_only=True)
+        if task.hardware != "nvidia":
+            from forgekernel.hardware.manager import HardwareManager, select_device
+            from forgekernel.loop.cli import BackendError, RealBackend
+            try:
+                _check_delivery(task, machine)
+                device = select_device(task.hardware, machine)
+                if resuming:
+                    # Calibration, student and reference jobs use different Git directories.
+                    ref = taskcard.ref_tree(task.name)
+                    for op, workspace in ((task.name, run.operators_dir / task.name),
+                                          (task.name, run.ws), (ref, run.operators_dir / ref)):
+                        backend = RealBackend(op, workspace, None, "forge", "forge@localhost")
+                        backend.wait_for_hardware_job(device)
+                state = HardwareManager(task.hardware).preflight(task.hardware_plan, device, run.dir)
+                if state["simulated"]:
+                    raise ValueError("simulated devices are limited to --test-hardware")
+            except (MachineError, ValueError, OSError, BackendError) as exc:
+                # Preflight diagnostics go to the run log and the attempt archive.
+                if run.record()["status"] == runs_mod.STATUS_CREATED:
+                    run.update(status=runs_mod.STATUS_FAILED, target_met=False, error=str(exc))
+                sys.stderr.write(f"[forge] {exc}\n")
+                return 2
         run.update(status=runs_mod.STATUS_RUNNING)
         try:
             rc = _drive(run, task, machine, resuming=resuming, harvest_only=harvest_only)
         except Exception as e:  # noqa: BLE001 -- the record must say why the run stopped
             run.update(status=runs_mod.STATUS_FAILED, error=f"{type(e).__name__}: {e}")
+            if task.hardware != "nvidia":
+                run.update(target_met=False, confirmation="unconfirmed")
+                sys.stderr.write(f"[forge] {e}\n")
+                return 2
             raise
-        stop = loop_stop(run, task) if rc == 0 else None
-        met = rc == 0 and confirmed_at_target(run, task)
-        final = (runs_mod.STATUS_DONE if stop == STOP_TARGET or met
-                 else runs_mod.STATUS_STOPPED)
-        run.update(status=final, loop_rc=rc, stop=stop, target_met=met)
+        outcome = {}
+        if task.hardware == "nvidia":
+            stop = loop_stop(run, task) if rc == 0 else None
+            met = rc == 0 and confirmed_at_target(run, task)
+            final = runs_mod.STATUS_DONE if stop == STOP_TARGET or met else runs_mod.STATUS_STOPPED
+        else:
+            from forgekernel.loop.cli import CONFIRMABLE_STOPS
+            summary = loop_summary(run, task)
+            stop = summary.get("stop")
+            current = None
+            error = None
+            if rc != 0 or stop not in CONFIRMABLE_STOPS:
+                final = runs_mod.STATUS_FAILED
+                error = stop or (f"loop exit {rc}" if rc else "missing loop stop")
+                met = False
+            else:
+                if summary.get("confirmation") == "confirmed":
+                    current = confirmation(run, task)
+                met = _meets_target(current, task)
+                final = runs_mod.STATUS_DONE if met else runs_mod.STATUS_STOPPED
+            outcome = dict(confirmation="confirmed" if current else "unconfirmed", error=error)
+        run.update(status=final, loop_rc=rc, stop=stop, target_met=met, **outcome)
         write_report(run, task, rc)
         return 0 if final == runs_mod.STATUS_DONE else 2
 
@@ -374,18 +450,26 @@ STOP_TARGET = "target"
 
 def loop_stop(run, task) -> str | None:
     """Why the loop ended (its summary's ``stop``: target, meta_budget, infeasible, ...)."""
+    return loop_summary(run, task).get("stop")
+
+
+def loop_summary(run, task) -> dict:
     from forgekernel.loop.cli import SUMMARY_FILE
     try:
-        return json.loads((run.operators_dir / task.name / SUMMARY_FILE).read_text()).get("stop")
+        summary = json.loads((run.operators_dir / task.name / SUMMARY_FILE).read_text())
+        return summary if isinstance(summary, dict) else {}
     except (OSError, ValueError):
-        return None
+        return {}
 
 
 def confirmed_at_target(run, task) -> bool:
     """Whether the final confirmation of the best kernel meets the task's target, whatever
     stopped the loop (a budget can run out after the target was reached on noisy readings).
     A correctness-monitor alarm on that kernel rules it out."""
-    c = confirmation(run, task)
+    return _meets_target(confirmation(run, task), task)
+
+
+def _meets_target(c, task) -> bool:
     if c is None or (c.get("correctness_monitor") or {}).get("status") == "alarm":
         return False
     if task.target.ms is not None:
@@ -408,6 +492,26 @@ def _drive(run, task, machine, *, resuming: bool, harvest_only: bool) -> int:
             run.update(judge_written=True, stage="judge written")
             rec = run.record()
         check = judge_mod.load_check(check_dir)
+        if task.hardware != "nvidia":
+            from forgekernel.hardware.manager import CONTRACT
+            from forgekernel.hardware.receipts import freeze_contract
+
+            reference = run.operators_dir / taskcard.ref_tree(task.name)
+            frozen = (run.dir / CONTRACT).exists() or rec.get("contract_sha256")
+            if frozen or rec.get("tolerance_frozen"):
+                if not frozen or not all(map(taskcard.sealed_tree_ready, (op_dir, reference))):
+                    raise ValueError("incomplete frozen hardware evaluation trees or contract")
+                freeze_contract(run, op_dir, reference)
+                if not rec.get("tolerance_frozen"):
+                    tol = json.loads((op_dir / taskcard.PROBLEM).read_text())["tolerance"]
+                    run.update(tolerance_frozen=True, tolerance=tol["outputs"], stage="tolerance frozen")
+                _refresh_machine(run, task, machine)
+                break
+            # An interruption may leave one tree or an uncommitted reference payload.
+            # Recreate both together so they always share the same sealed reference.
+            if (op_dir.exists() or reference.exists()) and not all(
+                    map(taskcard.sealed_tree_ready, (op_dir, reference))):
+                _discard_trees(run, task)
         if not op_dir.exists():
             run.update(stage="writing the trees")
             taskcard.write_card(run, task, check, machine)
@@ -443,10 +547,15 @@ def _drive(run, task, machine, *, resuming: bool, harvest_only: bool) -> int:
     else:
         raise RuntimeError(f"the judge did not agree with the reference after "
                            f"{judge_mod.ATTEMPTS} attempts: {feedback}")
-    run.update(stage="probing NCU")
-    ncu = probe_ncu(task, op_dir)
+    if task.hardware != "nvidia":
+        from forgekernel.hardware.receipts import checked_contract
+        checked_contract(run.dir, op_dir, task.name)
+    ncu = False
+    if task.hardware == "nvidia":
+        run.update(stage="probing NCU")
+        ncu = probe_ncu(task, op_dir)
     run.update(ncu_available=ncu, stage="the loop")
-    if not ncu:
+    if not ncu and task.hardware == "nvidia":
         _say("NCU cannot profile on this machine: the run degrades to timing only (no "
              "per-kernel signatures, no timeline / stall pricing)")
     taskcard.write_loop_toml(run, task, op_dir, deny=deny, ncu=ncu)
@@ -478,10 +587,15 @@ def write_judge(run, task, check_dir: Path, deny: list[str], feedback: str = "")
     from forgekernel.loop.cli import RealBackend
     check_dir.mkdir(parents=True, exist_ok=True)
     blackbox = task.mode == MODE_BLACKBOX
+    language = task.loop_language
+    if task.hardware != "nvidia":
+        from forgekernel.loop.lang_mode import ExecutionTarget
+        language = ExecutionTarget.from_plan(task.hardware_plan, run.dir)
     policy = AgentPolicy(oracle_mode="blackbox" if blackbox else "source",
                          repo_root=repo_root(), ref_source_paths=tuple(Path(p) for p in deny),
                          ref_source_urls=(), teacher_trees=(), dsl_source_dirs=(),
-                         secret_files=(), language=task.loop_language)
+                         secret_files=(), language=language,
+                         hardware_instructions=task.hardware_instructions)
     be = RealBackend(task.name, check_dir, None, "forge-judge", "forge-judge@localhost",
                      teacher_agent_cmd=agent_command(task.teacher, "teacher"),
                      agent_policy=policy)
@@ -489,8 +603,10 @@ def write_judge(run, task, check_dir: Path, deny: list[str], feedback: str = "")
     source = task.reference.source if task.mode == MODE_SOURCE else None
     for attempt in range(1, judge_mod.ATTEMPTS + 1):
         _say(f"the judge: teacher turn {attempt}/{judge_mod.ATTEMPTS}")
-        be.run_agent(judge_mod.judge_prompt(task, check_dir, reference_source=source,
-                                            feedback=feedback), role="teacher")
+        prompt = judge_mod.judge_prompt(task, check_dir, reference_source=source, feedback=feedback)
+        if context := task.hardware_resources.get("prompts/judge.md"):
+            prompt += "\nSupplementary target examples (core rules still apply)\n" + context
+        be.run_agent(prompt, role="teacher")
         problems = judge_mod.check_problems(check_dir, task)
         if not problems:
             _say("the judge: files pass the static check")
@@ -502,9 +618,15 @@ def write_judge(run, task, check_dir: Path, deny: list[str], feedback: str = "")
 
 def calibrate(task, op_dir: Path) -> dict:
     """The reference against the judge on the GPU (the card's ``calibrate`` task)."""
-    from forgekernel.loop.cli import RealBackend
+    from forgekernel.loop.cli import RealBackend, RetryableMeasurementError
     be = RealBackend(task.name, op_dir, None, "forge-judge", "forge-judge@localhost")
-    log = be.submit_gpu(taskcard.BRANCH, CALIBRATE_MODE)
+    try:
+        log = be.submit_gpu(taskcard.BRANCH, CALIBRATE_MODE)
+    except RetryableMeasurementError:
+        if task.hardware == "nvidia":
+            raise
+        _say("calibration measurement failed, retrying the same judge once")
+        log = be.submit_gpu(taskcard.BRANCH, CALIBRATE_MODE)
     return parse_calibration(log)
 
 
@@ -571,6 +693,9 @@ def run_loop(run, task, *, resuming: bool, harvest_only: bool) -> int:
         argv += ["--allow-preexisting-artifacts", "--allow-dirty-kb"]
     if harvest_only:
         argv.append("--harvest-only")
+    elif task.hardware != "nvidia":
+        # Early CLI failures produce no summary. Never consume an earlier stop reason.
+        (run.operators_dir / task.name / loop_cli.SUMMARY_FILE).unlink(missing_ok=True)
     _say("the loop: " + " ".join(argv[:5]) + " ...")
     return loop_cli.main(argv)
 
@@ -596,6 +721,12 @@ def confirmation(run, task) -> dict | None:
         c = json.loads((op_dir / "best_confirmation.json").read_text())
     except (OSError, ValueError):
         return None
+    if task.hardware != "nvidia":
+        from forgekernel.hardware.receipts import confirmed
+        try:
+            return confirmed(run, task, c)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
     if not c.get("sha") or not c.get("median_ms"):
         return None
     speedup = c.get("median_ratio")
@@ -619,6 +750,8 @@ def best_of(run, task) -> dict | None:
     c = confirmation(run, task)
     if c is None:
         return None
+    if task.hardware != "nvidia":
+        return c
     kf = taskcard.kernel_file(task)
     src = subprocess.run(["git", "-C", str(run.ws), "show", f"{c['sha']}:{kf}"],
                          capture_output=True, text=True)
@@ -637,6 +770,8 @@ def write_report(run, task, rc: int) -> Path:
         lines.append("- the final confirmation meets the target")
     best = best_of(run, task)
     if best is not None:
+        if task.hardware != "nvidia" and rec.get("confirmation") != "confirmed":
+            lines.append("- This result is from a previous independent confirmation.")
         lines.append(f"- best: {best['sha'][:12]} -- {best['window']} median {best['median_ms']} ms"
                      + (f", {best['speedup']:.4f}x the reference" if best.get("speedup") else ""))
         if best.get("kernel"):
@@ -644,8 +779,14 @@ def write_report(run, task, rc: int) -> Path:
             kf.parent.mkdir(exist_ok=True)
             kf.write_text(best["kernel"], encoding="utf-8")
             lines.append(f"- kernel: {kf.relative_to(run.dir)}")
+    elif task.hardware != "nvidia":
+        (run.dir / BEST_DIR / Path(taskcard.kernel_file(task)).name).unlink(missing_ok=True)
     lines.append(f"- workspace: {run.ws}")
-    kb = kb_changes()
+    kb = kb_changes() if task.hardware == "nvidia" else []
+    if task.hardware != "nvidia":
+        lines += [f"- hardware: {task.hardware} ({task.arch})",
+                  f"- confirmation: {rec.get('confirmation', 'unconfirmed')}",
+                  "- run-local knowledge base: hardware/knowledge/"]
     if kb:
         lines += ["", "## New knowledge-base entries (review, then commit or discard)", ""]
         lines += [f"- {p}" for p in kb]
@@ -670,7 +811,7 @@ def cmd_export(argv) -> int:
     args = p.parse_args(argv)
     try:
         run = open_run(args.run)
-        task = load_task(run.task_dir, name=run.task_name)
+        task = load_task(run.task_dir, name=run.task_name, frozen=run.dir, offline=True)
     except (RunError, TaskError) as e:
         sys.stderr.write(f"[forge] {e}\n")
         return 2
